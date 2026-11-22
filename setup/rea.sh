@@ -10,6 +10,10 @@
 #   ~/Developer/tools/ipatool/ipatool        ipatool, latest GitHub release (not pinned),
 #                                            symlinked from the versioned binary
 #
+#   libimobiledevice / mitmdump / jq         live-capture deps (Homebrew/apt/pipx, idempotent,
+#                                            bottom of file); the same set the decompilation
+#                                            repo's `make capture-deps` ensures
+#
 # Take JAVA_HOME and GHIDRA_INSTALL_DIR from zsh/.zshenv. ipatool needs a
 # one-time `ipatool auth login` per machine (Apple ID, 2FA, keychain); this
 # script never handles credentials.
@@ -336,8 +340,66 @@ else:
     echo "✓ ipatool: $dir/ipatool -> $name"
 }
 
+# ---------------------------------------------------------------------------
+# Live-capture deps (libimobiledevice, mitmproxy, jq) — the same deps that the
+# decompilation repo's `make capture-deps` ensures, mirrored here so a fresh
+# machine's bootstrap installs them too. Idempotent: skipped once present.
+# macOS uses Homebrew; Linux uses apt; mitmproxy via pipx (or pip --user).
+# ---------------------------------------------------------------------------
+
+install_live_capture_deps() {
+    if ! command -v idevice_id >/dev/null 2>&1; then
+        if [ "$OS_NAME" = Darwin ]; then
+            command -v brew >/dev/null 2>&1 || { echo "Error: Homebrew is required to install libimobiledevice." >&2; exit 1; }
+            echo "Installing libimobiledevice (Homebrew)..."
+            brew install libimobiledevice
+        else
+            echo "Installing libimobiledevice-utils (apt)..."
+            apt-get install -y libimobiledevice-utils
+        fi
+    fi
+    if ! command -v jq >/dev/null 2>&1; then
+        if [ "$OS_NAME" = Darwin ]; then
+            echo "Installing jq (Homebrew)..."
+            brew install jq
+        else
+            echo "Installing jq (apt)..."
+            apt-get install -y jq
+        fi
+    fi
+    if ! command -v mitmdump >/dev/null 2>&1; then
+        if command -v pipx >/dev/null 2>&1; then
+            if pipx install mitmproxy; then
+                echo "Installed mitmproxy (pipx)."
+            else
+                # Homebrew pythons can ship a broken platform.mac_ver() that makes
+                # pipx fail to build its venv (observed python@3.12/3.15); retry with
+                # the first interpreter that reports a sane platform.
+                GOOD="$(for p in "$(command -v python3 2>/dev/null)" /opt/homebrew/bin/python3.13 /opt/homebrew/bin/python3.12 /usr/bin/python3; do [ -n "$p" ] || continue; "$p" -c 'import platform,sys; sys.exit(0 if platform.mac_ver()[0] else 1)' >/dev/null 2>&1 && { echo "$p"; break; }; done)"
+                GOOD="${GOOD:-python3}"
+                echo "Retrying mitmproxy install with python=$GOOD ..."
+                pipx install --python "$GOOD" mitmproxy
+            fi
+        elif command -v python3 >/dev/null 2>&1; then
+            echo "Installing mitmproxy (python3 --user)..."
+            python3 -m pip install --user mitmproxy
+        else
+            echo "Error: neither pipx nor python3 available to install mitmproxy." >&2
+            exit 1
+        fi
+    fi
+    for b in idevice_id idevicebackup2 idevicepair mitmdump jq; do
+        if command -v "$b" >/dev/null 2>&1; then
+            echo "✓ $b available ($(command -v "$b"))"
+        else
+            echo "! $b not yet on PATH after install (start a new shell)." >&2
+        fi
+    done
+}
+
 install_jdk
 install_ghidra
 install_ipatool
+install_live_capture_deps
 
-echo "✓ JDK $JDK_RELEASE, Ghidra $GHIDRA_VERSION and ipatool (latest) ready"
+echo "✓ JDK $JDK_RELEASE, Ghidra $GHIDRA_VERSION, ipatool (latest) and live-capture deps ready"
