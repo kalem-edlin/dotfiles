@@ -61,7 +61,10 @@ chmod +x "$shim_dir/tmux" "$shim_dir/date" "$shim_dir/ps"
 
 PATH="$shim_dir:$PATH"
 export PATH
-unset TMUX TMUX_PANE AGENT_STATE_OFF AGENT_STATE_PANE
+unset TMUX TMUX_PANE AGENT_STATE_OFF AGENT_STATE_PANE TMUX_REMOTE_WORKSPACES_CONFIG
+# The thread-mirroring tap must stay off here, whatever the machine's config
+# says (its own cases are in agent-state-threads-test.sh).
+export RW_THREADS_PLUGIN_DIR="$scratch/no-plugin" THREAD_MIRROR_STATE_DIR="$scratch/no-state"
 export TMUX_TMPDIR="$scratch/tmux-tmpdir"
 if [ "$(command -v tmux)" != "$shim_dir/tmux" ]; then
   printf 'ABORT: tmux does not resolve to the shim\n' >&2
