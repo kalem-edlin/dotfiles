@@ -426,3 +426,26 @@ Recorded 2026-11-22 when P0 and P1 were built. These are implementation decision
 - I11 Hook. `on_status` must be a non-empty array of strings or null; anything else disables the hook and is logged. After the commit the authority writes the event to `hooks/<event_id>.json` and starts a detached supervisor (`rwthreads.py run-hook <file>`, new session) that runs the argv with that file as stdin, kills the process group after `on_status_timeout_seconds`, appends `{event_id, argv0, exit|timeout, duration_ms}` to `hook.log`, and deletes the payload. Run once, no retry.
 - I12 Show. `source` is `transcript` or `journal`. P1 never captures a pane: no adapter can isolate the assistant region confidently yet, which the failure rules allow. The controller's transcript is read when the controller is this host (binding `transcript_path` for Claude, `session_file` for pi), or through `ssh <authority> rw threads show --local` when the controller is the authority and this host is not. A laptop controller seen from the authority is unreachable by design (no inbound ssh), so the authority returns journal text with `fresh: false`. Working reads the latest assistant text after the last user prompt. Awaiting and done prefer that transcript text when it is newer than the event, else the event message.
 - I13 Retention. The journal keeps events newer than `recent_days`. Pruning rewrites `journal.jsonl` under the lock at most once an hour from ingest, and `rw threads prune-journal [--older-than-seconds N]` (internal, used by tests) forces it.
+
+### Build outcomes (2026-11-22)
+
+Additions made during the build, beyond I1-I13:
+
+- I14 A status event from a host that is not the thread's controller is rejected as `not_controller` even when its epoch matches. Only a `bind` moves control (shadow takeover).
+- I15 The Claude tap spools `PreToolUse` and `PostToolUse` only when `tool_name` is `AskUserQuestion`, so ordinary tool calls write nothing and start no process.
+- I16 A watch relayed over ssh adds `ServerAliveInterval=30` and `ServerAliveCountMax=3`, so a dead link ends the local relay.
+
+Review findings and their outcomes:
+
+- F1 Fixed. The first build ended a watch on stdin EOF when it ran under sshd. `ssh -n mini rw threads watch <id> --until done` would then have exited 0 with no event, a false match. A watch now never reads stdin.
+- F2 Fixed. Ingest appended the journal line before saving `next_sequence`, so a crash between them could reuse a sequence. The meta is now saved first, and a crash leaves a gap instead.
+- F3 Fixed, found by the end-to-end test. `show` treated transcript text without a record timestamp as newer than the event when the file's mtime was newer. The mtime dates the last write, not that text, so `show` returned an earlier turn's question as fresh. Untimed text now never beats the event message. Real Claude and pi records carry timestamps.
+
+Known gaps, accepted for the prototype:
+
+- R1 A watch whose consumer disconnected stays asleep until its next write fails. Each one costs one sleeping process and one FIFO. P4's consumer trial should measure whether this needs an active disconnect check.
+- R2 The laptop flusher retries only when the next event is published. An event spooled just before the laptop goes offline reaches the authority after the next hook event once connectivity returns. This is within the accepted loss window (D3).
+- R3 The taps publish only for agents in a live tmux pane that own the pane (I6). An agent outside tmux has no thread record yet.
+- R4 pi transcript reads take entries in file order, not pi's active branch. After a `/tree` branch switch, `show` can return text from another branch.
+- R5 Shadow mode needs `mode: "shadow"` in the authority's own `config.json`, not only the laptop's, and the authority host's alias must resolve to `mini` (`rw threads whoami`; write `mini` to `~/.local/state/thread-mirror-v2/host-alias` if its hostname differs). Until then the laptop's spool grows and nothing is lost.
+- R6 Seen from the authority, a thread whose controller is the laptop has journal text only (`fresh: false`), because the authority never connects to the laptop.

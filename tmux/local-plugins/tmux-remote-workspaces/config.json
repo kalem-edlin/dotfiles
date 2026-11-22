@@ -6,6 +6,13 @@
       "notes": "Always-on macOS Mini worker; terminal, Xcode, and Simulator duties."
     }
   ],
+  "thread_mirroring": {
+    "mode": "off",
+    "authority": "mini",
+    "recent_days": 30,
+    "on_status": null,
+    "on_status_timeout_seconds": 5
+  },
   "ssh": {
     "connect_timeout_seconds": 8,
     "preflight_timeout_seconds": 10,
