@@ -22,7 +22,8 @@ The system must:
 - let consumers block for a status condition instead of polling in loops;
 - support an optional opaque caller tag so an external agent driver can correlate a thread it started;
 - tolerate the accepted loss windows rather than blocking a handoff for a final copy; and
-- prove the new path in shadow mode before it controls any existing `rw` handoff.
+- prove the new path in shadow mode before it controls any existing `rw` handoff; and
+- let an external agent (driven by Kalem from his phone) read, decide and push focus-agent work forward through the always-on authority, over the tailnet, with the laptop asleep (goal added 2026-11-25, see "Agent paths with the laptop asleep").
 
 `mini` is deployment configuration, not a code-level assumption. The design calls it the authority so another always-on worker can replace it later.
 
@@ -452,12 +453,24 @@ Known gaps, accepted for the prototype:
 
 ## Revision 2026-11-24: heavy roots and the shared control plane
 
-Investigation and spec work only, done before P2 starts. Two problems were raised by the curator brief and answered by Kalem on 2026-11-24. Codes continue the numbering above: findings `F4`-`F9` (the build review used `F1`-`F3`), decisions `D9`-`D17`, risks `R7`-`R10`. Open decisions for Kalem are `K1`-`K4` at the end. Measurements are from 2026-11-22, laptop on the Tailscale route, mini probed read-only.
+Investigation and spec work only, done before P2 starts. Two problems were raised by the curator brief and answered by Kalem on 2026-11-24. Codes continue the numbering above: findings `F4`-`F10` (the build review used `F1`-`F3`), decisions `D9`-`D19`, risks `R7`-`R11`. The open decisions `K1`-`K4` were resolved on 2026-11-25 (see "Amendment 2026-11-25" and "Resolved decisions" at the end). Measurements are from 2026-11-22 and 2026-11-25, laptop on the Tailscale route, mini probed read-only.
 
 ### Intent (verbatim, condensed from the brief and the answers)
 
 1. "Heavy roots that aren't git repos. Today, handoff works on parent directories. Some roots aren't git repos at all, or they depend on large ignored data. For example `/Users/admin/Developer/decompilation` on the mini has git-ignored apps it can't work without. Work out how mirroring should handle roots like this." Answer: a manifest, whose "purpose is an ignore list of heavy, rebuildable matter kept OUT of mirroring (maybe node_modules, maybe LFS objects, Pods, decompilation snapshots and Ghidra DBs). The host that needs them rebuilds on demand (pnpm install, git lfs pull, etc.). Mirroring stays fast and never overwhelms a host's storage. Treat 'ignore and rebuild on demand' as the general rule. It must never require editing .gitignore files across repos." Placement: per directory, or "global in dotfiles: one file mapping directories to custom ignore lists, shared by both hosts through dotfiles main, in the style of `file-mentions/.config/file-mentions/ignore`", keyed so it resolves on both hosts, with worktrees inheriting their repo's entry. The curator leans global. "decompilation: Kalem merges the two diverged copies once by hand; the manifest then excludes snapshots and Ghidra DBs." Submodules: yes, in P2.
 2. "A shared tmux control plane. Every host sees the same session picker, the same statuses and the same handoff actions, and the laptop is just one client among several over Tailscale. From any host he could pull control of a thread back. For panes that another host owns, work out whether attaching over SSH or a view-only mirror is better. Personal agents would plug in at the same level of abstraction a human uses: read statuses, inject prompts, pull or confirm handoffs and ownership, without reading tmux directly." Answers: laptop as an outbound-only client, SSH as a manual fallback; CLI first, cross-host rows in the laptop picker, a mini picker deferred; `rw threads send` is the injection verb. "Keep the tooling generic, with nothing specific to Grok Bot." Both problems de-risked, not gold-plated.
+
+### Amendment 2026-11-25 (Kalem's answers to K1-K4 and one correction)
+
+- K1, K2, K4 accepted as recommended.
+- "There is always exactly ONE laptop host (Kalem's main focus machine), however many other hosts join. Make the fixed alias `laptop` and simplify anything that assumed several client hosts."
+- K3 changed: "`~/Developer/decompilation` on the laptop is the source of truth. No merge. The mini copy is cleared before the first sync." The stale `idol-app` record and the mini's `idol-app` and `rea` symlinks are cleaned up in that same step.
+- "A laptop-owned thread runs on the laptop and Kalem types into it directly. The client link only carries status and pending requests. `rw threads send/take/list/show` are mainly for agents (Grok Bot) reading, deciding and acting, and `take` hands ownership of the thread, its synced chat and mirrored dir between hosts."
+- Transport: "all host-to-host traffic (sync, mirroring, rw threads relays) uses the existing Tailscale tailnet as it works out of the box (MagicDNS names, plain ssh over the tailnet, Tailscale SSH if it fits). Don't invent a separate transport or diverge dotfiles practice from it." Check whether the mini can reach the laptop when awake, and say whether D13's outbound-only client is still needed.
+
+- Addendum: "A primary goal of threads / tmux-remote-workspaces: Grok Bot agents (driven by Kalem from his phone) must be able to read, decide and push focus-agent work forward through the always-on mini, without the laptop being on. State this as an explicit goal in the spec, and check that every agent path (list, show, watch, send, take, start) works with the laptop asleep, through the mini over the tailnet." Also update the focus-agents skill's Mechanics to use `rw threads` through the mini once live, with the manual tmux send as the fallback.
+
+The decisions below were edited in place to match; F10, D18, D19 and the asleep check were added, and the goal joined the Intent list.
 
 ### Findings
 
@@ -467,6 +480,7 @@ Investigation and spec work only, done before P2 starts. Two problems were raise
 - F7 costs are fine; the walk is the problem. The link was Tailscale direct: 11 MB/s up, 19 MB/s down. A first full copy of decompilation is about 12 minutes; its work product about one second. `git status --ignored=matching` takes about 0.1 s on both heavy roots, so the 30 s reconcile loop is cheap. What costs is the rsync channel walking what it is told to include.
 - F8 stale ownership record. The laptop holds `owned/295105254/record.json` for `~/Developer/idol-app` with `owner: worker`, 19 endpoint ids and zero live endpoints; on the mini `~/Developer/idol-app` is now a symlink to `~/Developer/decompilation` and `~/Developer/rea` a symlink into its `lib/rea`. The record no longer describes anything real. The picker and `rw status` still call the root remote.
 - F9 control-plane topology today. The laptop reaches the mini. The mini cannot reach the laptop (its key is not in the laptop's `authorized_keys`, though the laptop's sshd is up). The personal-agent box's key is authorized on both Macs; the mini cannot reach that box. The mini has no outer tmux, only hidden `rw-*` sessions, and its server was not running. The cross-host status layer already exists: in shadow mode every host's events land in the authority journal, so `rw threads watch` and `show` are already the shared read path, and `libexec/remote-state` already streams a worker pane's `@agent_*` onto its laptop pane.
+- F10 Tailnet reachability (probed 2026-11-25). From the mini, MagicDNS resolves `kalems-macbook-pro.tail8b3a6a.ts.net` (34 ms) and the laptop's port 22 answers while the laptop is awake; plain ssh fails only on key auth (`Permission denied (publickey)`). Neither Mac advertises Tailscale SSH host keys (`tailscale status --json`, `SSH_HostKeys` absent on both; the macOS GUI clients 1.104.7 and 1.98.10 do not run the Tailscale SSH server), and `tailscale ssh` from the mini falls through to its usage text. So Tailscale SSH does not fit; OpenSSH over the tailnet with authorized keys, which is what every `rw` alias already does, is the transport. Asleep, the laptop answers nothing on any path.
 
 ### Decisions: heavy roots
 
@@ -492,8 +506,9 @@ DerivedData
 .venv
 venv
 
-[github.com/kalem-edlin/content-engine]
-packages/native-tools/ios/Models
+# content-engine needs no section: [*] covers node_modules, .next and Pods,
+# and LFS objects are never mirrored (K2). A repo section looks like
+# [github.com/kalem-edlin/content-engine] and matches every worktree.
 
 [~/Developer/decompilation]
 apps/*/snapshots
@@ -515,6 +530,8 @@ Rules are concatenated in file order (`[*]` first, then every matching section),
 
 Anything the manifest excludes stays where it is and is never deleted on either side; the controlling host rebuilds or fetches it when a thread needs it (`pnpm install`, `git lfs pull`, a Ghidra re-run). rw does not run the rebuild: "consume, never provision" holds. On resume the materializer prints one line into the resumed pane naming the excluded top-level entries that are absent on this host, for example `rw: excluded by mirror-ignore and absent here: node_modules, apps/expo/ios/Pods`, so the agent or user knows what to rebuild. An excluded path is host-local by definition; a project that depends on knowing where such material lives records that in its own notes, as the decompilation ledgers do.
 
+LFS objects are never mirrored (K2, resolved). v2 drops the `--check-lfs` snapshot of the whole `.git/lfs/objects`; tracked LFS files travel as pointers inside the bundle, and the controller runs `git lfs pull` when it needs the content. The resume notice of the previous paragraph names `git lfs objects` when the repository uses LFS and the materialized tree holds unsmudged pointers. The manifest cannot express this because LFS files are tracked (D9's rule), so it is configuration, not a pattern.
+
 The cap: a first generation whose byte count exceeds `thread_mirroring.first_generation_cap_bytes` (default 1 GiB) is refused. The refusal lists the ten largest contributors, so the fix is usually a manifest line rather than a confirmation. `prefix e` shows the refusal and a confirming row; the CLI needs `--allow-size`. Later generations are deltas and uncapped. The cap counts the whole first generation (tracked, untracked and included ignored bytes), since `ente` shows a tracked tree can be the heavy part.
 
 #### D11 Submodules travel as nested roots
@@ -529,13 +546,17 @@ A root listed under `thread_mirroring.never_mirror` (home-relative, default `["D
 
 The verdict asked for by the brief: this extends the spec. D2 (authority-owned control records), D5 (handoff as an epoch and lock transfer), D7 (journal and `watch` as the one read path) and D8 (semantic status) already describe a control plane whose state lives on the authority; what was missing is a read model, a way to request control and prompts from a host that is not the controller, and the laptop behaving as a client of that state. The one direction change is to `docs/tmux-remote-workspaces.md`, "Local first": the laptop tmux server stops being the only visible coordination layer and becomes one client of the authority's thread feed. Nothing below adds a second source of truth or a second status path.
 
-#### D13 The laptop is an outbound-only control client
+What the control plane is for, in Kalem's words: a laptop-owned thread runs on the laptop and he types into it directly; the client link carries only status and pending requests. `rw threads list`, `show`, `take` and `send` are mainly for agents reading, deciding and acting, and for the picker's remote rows. `take` hands ownership of the thread, its synced chat and its mirrored directory between hosts; nothing else moves ownership. There is exactly one laptop, alias `laptop`; every other host is the authority or a worker from `config.json`.
 
-One long-lived process per tmux server lifetime, `rwthreads.py client`, started by the plugin entry (`tmux-remote-workspaces.tmux`) when the mode is `shadow` or `control` and never in `off`. It holds one `ssh <authority> rw threads watch --control --host <alias>` stream with the keepalive options of I16 and reconnects with capped backoff. On every connect it flushes the publisher spool (closing R2's gap: an event spooled while offline no longer waits for the next hook event), then acts on records addressed to this host: `take` requests (D15) and `send` prompts (D16). It writes a heartbeat to the authority (`hosts/<alias>.json`: `last_seen`, `client_pid`, `tmux_server_pid`) at most once a minute while connected, and mirrors the authority's thread feed into `thread-mirror-v2/feed.json` locally (D14). The authority runs the same client in process for threads it controls itself. The authority never connects to a client host; R6 stands. A request for an offline host stays pending on the authority and is visible as such; nothing times out into a second controller (D2). SSH from another host or an agent into the laptop remains possible where a key is authorized and is the manual fallback, not a path rw depends on.
+#### D13 The laptop holds one control stream to the authority
+
+One long-lived process per laptop tmux server lifetime, `rwthreads.py client`, started by the plugin entry (`tmux-remote-workspaces.tmux`) when the mode is `shadow` or `control` and never in `off`. It holds one `ssh <authority> rw threads watch --control --host laptop` stream with the keepalive options of I16 and reconnects with capped backoff. On every connect it flushes the publisher spool (closing R2's gap: an event spooled while offline no longer waits for the next hook event), then acts on records addressed to `laptop`: `take` requests (D15) and `send` prompts (D16). It writes a heartbeat to the authority (`hosts/laptop.json`: `last_seen`, `client_pid`, `tmux_server_pid`) at most once a minute while connected, and mirrors the authority's thread feed into `thread-mirror-v2/feed.json` locally (D14). The authority runs the same loop in process for threads it controls itself; a further always-on worker, if one is ever added, runs the same client under its own alias. A request for a sleeping laptop stays pending on the authority and is visible as such; nothing times out into a second controller (D2).
+
+Is the stream still needed now that F10 shows the mini can reach an awake laptop? Yes, and it is the only control path, not a fallback. Asleep, the laptop is unreachable on every path, so inbound ssh is no fallback for sleep. Awake, the live stream already delivers a record the moment the authority commits it, so an inbound push would gain no latency and would add a second delivery path to reconcile. Control therefore stays record-based: requests are written on the authority and the controller's client picks them up. What inbound ssh to the laptop does add is on-demand reads while awake: `rw threads show` from the authority can relay to a laptop-controlled thread instead of returning journal text (`fresh: false`, R6), and the mini can attach to a laptop pane (D17). That needs the mini's key in the laptop's `authorized_keys` (operator step S2) and nothing else; rw never depends on it for control.
 
 #### D14 Thread read model and picker rows
 
-`rw threads list [--json] [--host <alias>] [--root <path>] [--status <s>]` runs on the authority (relayed from a client host as `watch` is) and prints one row per thread: `thread_id`, `provider`, `root`, `controller`, `status`, `status_age_seconds`, `last_activity_at`, `pinned`, `pending` (a take or send record, when present), `caller_tag`, `generations` (whether a complete source and conversation generation exist, and their ages) and the controller's pane binding (session name, window and pane index) where known. This is the feed the client mirrors into `feed.json`, and it is the only data the picker needs.
+`rw threads list [--json] [--host <alias>] [--root <path>] [--status <s>]` runs on the authority (relayed from the laptop as `watch` is) and prints one row per thread: `thread_id`, `provider`, `root`, `controller`, `status`, `status_age_seconds`, `last_activity_at`, `pinned`, `pending` (a take or send record, when present), `caller_tag`, `generations` (whether a complete source and conversation generation exist, and their ages) and the controller's pane binding (session name, window and pane index) where known. This is the feed the client mirrors into `feed.json`, and it is the only data the picker needs.
 
 The laptop picker gains remote-thread rows. It reads `feed.json` as it reads `owned/*/record.json` today (one file read, no process, no ssh, D111 precedent). A thread whose controller is another host and which has no pane on this server appears as a row under the worktree of its root when that worktree exists here, otherwise as a bare row, with the status chip and age from the feed and a grey "stale" marker when the feed is older than two heartbeats. Actions on such a row: `enter` attaches when D17 allows it, otherwise views; `v` views (`rw threads show` in a popup); `T` requests control (`rw threads take --to <this host>`). Keys are proposals for the picker's own doc; `v` and `T` are unbound today. The mini picker is deferred (Q4): the CLI is the surface on a non-laptop host for now.
 
@@ -546,7 +567,7 @@ rw threads take <id> --to <host-alias> [--when idle|now]
 rw threads cancel <id>
 ```
 
-`take` writes a pending record on the thread at the authority: `{action: "take", to, requested_by (host alias, plus caller tag when given), requested_at, when}`. Nothing moves until the current controller's client sees it. The controller then runs the accepted handoff sequence (steps 3 to 7 under "Handoff sequence"): quiesce at a turn boundary (`idle`, the default) or interrupt the turn (`now`), transfer epoch and locks, let the destination materialize and resume. A take whose destination lacks a complete generation fails as D5 says, with the error on the record. `/remote-handoff to <alias>`, `/remote-handoff back` and `rw request handback` become callers of `take` in control mode, so there is one transfer path. Hosts are the authority alias, the worker aliases in `config.json` and each client's persisted alias (I3). Whether an agent-initiated take needs a human confirmation is K1.
+`take` writes a pending record on the thread at the authority: `{action: "take", to, requested_by (host alias, plus caller tag when given), requested_at, when}`. Nothing moves until the current controller's client sees it. The controller then runs the accepted handoff sequence (steps 3 to 7 under "Handoff sequence"): quiesce at a turn boundary (`idle`, the default) or interrupt the turn (`now`), transfer epoch and locks, let the destination materialize and resume. A take whose destination lacks a complete generation fails as D5 says, with the error on the record. `/remote-handoff to <alias>`, `/remote-handoff back` and `rw request handback` become callers of `take` in control mode, so there is one transfer path. Hosts are `laptop`, the authority alias and the worker aliases in `config.json`. An agent-initiated take is honored at once (K1, resolved): the requester is authenticated by ssh, and `cancel` withdraws a pending take. A take moves the thread, its conversation generation and its source generation together; it is the only ownership change there is.
 
 #### D16 `rw threads send`: the prompt-injection verb
 
@@ -558,15 +579,40 @@ rw threads send <id> --prompt-file - [--when idle|now] [--ttl <seconds>]
 
 #### D17 Attach when SSH exists, view otherwise
 
-For a pane another host controls: attach over SSH when this host can reach the controller (today the laptop reaching the mini), through the existing visit endpoint and hidden `rw-*` session, so there is one attach mechanism. View-only means `rw threads show` on demand (transcript or journal text, with `fresh`), which works for every thread from every host and while the controller is asleep. No streamed terminal mirror is added: it would be a third status path, it would scrape panes against D7 and D8, and `remote-state` already carries the one pane fact the picker needs. Consequence: a laptop-controlled thread seen from the mini or by an agent is view-only, which is what F9's topology allows without authorizing new inbound keys.
+For a pane another host controls: attach over SSH when this host can reach the controller (today the laptop reaching the mini), through the existing visit endpoint and hidden `rw-*` session, so there is one attach mechanism. View-only means `rw threads show` on demand (transcript or journal text, with `fresh`), which works for every thread from every host and while the controller is asleep. No streamed terminal mirror is added: it would be a third status path, it would scrape panes against D7 and D8, and `remote-state` already carries the one pane fact the picker needs. Consequence: a laptop-controlled thread seen from the mini or by an agent is view-only until the mini's key is authorized on the laptop (S2); with it, and while the laptop is awake, the same rule makes attach available from the mini, through a hidden session the laptop client creates for the visit. Asleep, view-only from the journal is all there is, on every path.
+
+#### D18 Transport is OpenSSH over the tailnet, as today
+
+Every host-to-host byte (sync and mirror generations, spool flush, `watch`, `show` and `list` relays, the control stream, attach) goes over the existing OpenSSH aliases on the Tailscale tailnet, exactly as `rw` does now: `BatchMode=yes`, the configured connect timeout, the alias's `ControlMaster`. MagicDNS names may stand in for tailnet IPs in `~/.ssh/config.local`; nothing in rw cares which. Tailscale SSH is not used because the macOS GUI clients do not serve it (F10). No message bus, HTTP endpoint, relay daemon or second transport is introduced, and the dotfiles ssh practice (`ssh/.ssh/config` defaults, machine entries in the untracked `config.local`) is unchanged.
+
+#### D19 Taking a thread from an absent controller
+
+The asleep check below found one gap: D5 and D15 need the current controller to quiesce and hand over, and a sleeping laptop cannot. An agent that wants to push a laptop-owned thread forward while the laptop is off would be stuck, which defeats the goal. So the authority may execute a `take` itself when the controller is absent: its heartbeat (D13) is older than `thread_mirroring.absent_after_seconds` (default 120) and a complete destination source and conversation generation exist. The authority then increments the epoch, moves the thread and worktree locks to the destination, materializes the generations there and resumes, exactly as steps 4 to 7 of the handoff sequence. The default `--when idle` is judged from the last committed status: a thread whose last status is `working` is not taken from an absent controller unless `--when now` is given, because its last turn may have been cut by sleep. This is not the automatic expiry D2 forbids: nothing happens without an explicit request, and D2's epoch rule is what makes it safe. When the laptop wakes, its agent validates the epoch before any new turn, finds it stale, and that copy is frozen; any later-arriving old-epoch generation or event is recorded and not promoted. The loss is the accepted window (D3): what the laptop did after its last complete generation. The laptop client shows the user one line on wake naming the thread and the host that took it, and `rw threads show` on that thread reports the new controller. This also honors the 2026-11-21 note that a handoff must never make Kalem pick a host before leaving.
+
+### Agent paths with the laptop asleep
+
+The authority is the always-on mini; an agent reaches it over the tailnet with its already-authorized key (F9). "Works" means the verb completes on the authority with the laptop unreachable.
+
+| Verb | Laptop asleep, thread controlled by the authority | Laptop asleep, thread controlled by the laptop |
+|---|---|---|
+| `list` | Works: authority-local read. | Works: the row shows `controller: laptop`, the last status, its age and the stale heartbeat. |
+| `show` | Works: transcript on the authority. | Works, with `fresh: false` and the last committed message (R6). Nothing newer exists anywhere reachable. |
+| `watch` | Works: journal and FIFO wake on the authority. | Works, but no new event can arrive until the laptop wakes and flushes its spool (R2, now on connect). |
+| `send` | Works: the authority's in-process client pastes into the hidden pane at once (or when the turn ends). | Queued on the authority with its TTL; delivered when the laptop client connects. An agent that needs the work to move now takes the thread first (D19). |
+| `take --to <authority>` | Not applicable. | Works through D19 when a complete generation exists and the last status is not `working` (or `--when now`); otherwise pending until the laptop wakes. Refused with the reason when no complete generation exists (D5). |
+| `take --to laptop` | Pending until the laptop client connects; visible as pending. By design. | Not applicable. |
+| `start --worker <authority>` | Works: P4's remote creation runs on the authority. | Not applicable. |
+
+So every read works, `send` and `start` work for authority-controlled threads, and the one verb that needed a decision, pulling a laptop-owned thread to the authority, is covered by D19. The practical rule for an agent: long-lived threads that should be pushable while Kalem is away are started on, or taken to, the authority; a thread left on the laptop can be read and queued for, and taken when a complete generation exists.
 
 ### Amendments to the accepted sections
 
 - "Source generations", hard exclusions: the list moves into the `[*]` section of `mirror-ignore` (D9); the code keeps only the rule that `.git`, rw staging, backups and prior generations never travel. "Include ignored source and environment files unless they match a hard exclusion" stands, with the manifest as the exclusion source.
 - "Handoff sequence": step 2 is now "record a pending take" (D15); the sequence is unchanged.
 - "Failure behavior" gains: **First generation over the cap:** refuse, list contributors, require confirmation. **Take for an offline host:** stays pending and visible, never expires into a transfer. **Prompt undeliverable:** expires by TTL, recorded on the prompt record.
-- Configuration gains `first_generation_cap_bytes` (1073741824), `never_mirror` (`["Developer/tools", "Developer/ghidra_proj"]`) and `client_heartbeat_seconds` (60) under `thread_mirroring`.
-- The P1 contract's I3 host alias is also the address of a client host for `take`, `send` and heartbeats.
+- Configuration gains `first_generation_cap_bytes` (1073741824), `never_mirror` (`["Developer/tools", "Developer/ghidra_proj"]`) `client_heartbeat_seconds` (60) and `absent_after_seconds` (120) under `thread_mirroring`. No `self_alias` key: the laptop's alias is the constant `laptop` (K4, resolved).
+- The P1 contract's I3 is amended: a host that is neither the authority nor a configured worker is `laptop`, always, with no derivation from the hostname and no `host-alias` file on the laptop. Workers keep I3's rule. `laptop` is also the address for `take`, `send` and heartbeats. The hostname flip noted in I3 stops mattering here.
+- `--check-lfs` and the LFS snapshot under "Source generations" do not exist in v2 (D10).
 
 ### Phase changes
 
@@ -579,7 +625,7 @@ P2 adds: `mirror-ignore` parsing and the merged-rule command (D9); the cap and t
 - a `never_mirror` root gets status only and `take` refuses it;
 - the client flushes a spool left from an offline period on connect, heartbeats appear on the authority, `feed.json` reflects the journal within one event, and the picker shows a remote-thread row from the feed with no process spawned.
 
-P3 adds: `take` and `cancel` (D15) with `/remote-handoff` and `rw request handback` as callers; attach-or-view on remote rows (D17). Proof added: a take issued from the authority host moves a laptop-controlled throwaway thread when the laptop client connects and leaves it pending while the laptop is off; a take from a non-controller client host works the same way; `cancel` withdraws a pending take; a take on a thread without a complete destination generation fails with the error on the record; the `rw-*` attach path from a remote row reuses a visit endpoint.
+P3 adds: `take` and `cancel` (D15) with `/remote-handoff` and `rw request handback` as callers; attach-or-view on remote rows (D17). Proof added: a take issued from the authority host moves a laptop-controlled throwaway thread when the laptop client connects and leaves it pending while the laptop is off; a take issued by an agent over ssh to the authority works the same way; `cancel` withdraws a pending take; a take on a thread without a complete destination generation fails with the error on the record; with the laptop client stopped and its heartbeat aged past `absent_after_seconds`, a take to the authority of a laptop-controlled throwaway thread whose last status is `done` completes from the complete generations, the restarted laptop agent is refused its next turn by the stale epoch, and the same take with last status `working` stays pending without `--when now`; the `rw-*` attach path from a remote row reuses a visit endpoint.
 
 P4 adds: `send` (D16). Proof added: a prompt sent from the authority and from a consumer over SSH lands in the controller's pane as one message, the following Working event carries its `prompt_id`, `--when idle` waits out a working turn, a prompt for an offline laptop is delivered on reconnect inside its TTL and expires outside it, and the hook and `watch` need no change for a consumer to observe delivery.
 
@@ -588,11 +634,19 @@ P4 adds: `send` (D16). Proof added: a prompt sent from the authority and from a 
 - R7 Manifest drift between hosts: the mini reads its own dotfiles checkout, so a rule added on the laptop takes effect there only after `git pull`. The generation's manifest fingerprint makes the mismatch visible; `rw doctor` should report differing fingerprints. Accepted for the prototype.
 - R8 A pattern typo can exclude work product (a too-broad `out` rule, say). Excluded files are never deleted on either side, so the loss is "not mirrored", caught by the resume notice. The merged-rule command is the check before the first handoff of a root.
 - R9 `send` is only as safe as the adapter's paste: a prompt that the agent's TUI interprets as keys would be a delivery bug, not a mirroring one. The adapter must use bracketed paste and a single Enter, and the test suite must include a multi-line prompt with leading slashes and control characters stripped.
+- R11 An absent-controller take (D19) can freeze a turn the laptop was still finishing when it slept; the user sees the wake-up line and the authority's copy lacks that turn's tail. Bounded by D3 and visible, but it is the one place an agent's action can cost the user work. The `working` guard and the 120 s absence threshold are the mitigations; P5 should record how often it triggers.
 - R10 The laptop client is a new long-lived process per tmux server. If it dies, nothing is lost (the spool, requests and prompts wait on the authority), but takes and sends for the laptop stall silently until the next tmux start. `rw doctor` and the status chip should show client liveness.
 
-### Open decisions for Kalem
+### Resolved decisions (2026-11-25)
 
-- K1 Agent-initiated `take`: honor it at once (the requester is authenticated by SSH, and the curator's 2026-11-21 note grants prompt permission), or require a human confirmation in `prefix e` before a thread leaves the laptop. Recommendation: honor at once, with `cancel` available, and revisit after the P4 consumer trial.
-- K2 Default `[*]` rules: the list in D9 is the design's hard exclusions plus Pods and DerivedData. Whether LFS objects are excluded by default (fetch on demand, replacing today's `--check-lfs` snapshot of the whole `.git/lfs/objects`) is undecided; the content-engine section excludes only the models directory. Recommendation: exclude LFS objects by default and rely on `git lfs pull` on the controller.
-- K3 The one-time decompilation merge is Kalem's, by hand, before its first generation (F4). After it, the stale `idol-app` record (F8) needs `rw reclaim --force` or `rw forget` on the laptop and the symlinks on the mini need a decision; rw must not guess.
-- K4 Client host naming: the laptop's persisted alias is derived from a hostname that flips (`host-alias`, I3). A fixed `thread_mirroring.self_alias` (for example `laptop`) would make `take --to laptop` stable. Recommendation: add it.
+- K1 Agent-initiated `take` is honored at once; `cancel` withdraws it. Revisit after the P4 consumer trial. (D15)
+- K2 LFS objects are never mirrored; the controller runs `git lfs pull`. (D10)
+- K3 The laptop's `~/Developer/decompilation` is the source of truth. No merge. Operator step S1 below.
+- K4 The laptop's alias is the constant `laptop`; no config key, no hostname derivation. (D13, I3 amendment)
+
+### Operator steps before P2's first generation
+
+These are Kalem's, by hand, and rw never guesses at them.
+
+- S1 decompilation: on the mini, clear `~/Developer/decompilation` (the first generation then arrives as a full bundle plus the included ignored set; its 2.5 GB of snapshots are excluded by the manifest and must be re-pulled there if that lane needs them), remove the `~/Developer/idol-app` and `~/Developer/rea` symlinks, and on the laptop retire the stale `idol-app` record (F8) with `rw forget ~/Developer/idol-app --force` or `rw reclaim --force`, whichever `rw doctor` recommends for a record with no live endpoints. Anything on the mini worth keeping (the 187 newer cutai files, F4) is copied to the laptop first.
+- S2 (optional, enables attach and fresh `show` from the mini while the laptop is awake, D13 and D17): add the mini's `~/.ssh/id_ed25519.pub` to the laptop's `~/.ssh/authorized_keys` and a `Host laptop` entry with the MagicDNS name in the mini's `~/.ssh/config.local`. Without it everything in this revision still works; laptop-controlled threads are then view-only from elsewhere.
