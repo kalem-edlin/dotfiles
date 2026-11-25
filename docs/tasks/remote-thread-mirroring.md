@@ -1,6 +1,6 @@
 # Remote thread mirroring and control
 
-Status: design accepted; implementation has not started. Build it behind the `thread_mirroring.mode` flag and leave current `rw` behavior as the default until the prototype passes the validation phases below.
+Status: design accepted. P0 and P1 are built in shadow mode (2026-11-22, contract below). The 2026-11-24 revision (heavy roots, shared control plane) is accepted and amends P2 to P4. Everything stays behind the `thread_mirroring.mode` flag with current `rw` behavior as the default until the prototype passes the validation phases below.
 
 Related current-system documentation:
 
@@ -449,3 +449,150 @@ Known gaps, accepted for the prototype:
 - R4 pi transcript reads take entries in file order, not pi's active branch. After a `/tree` branch switch, `show` can return text from another branch.
 - R5 Shadow mode needs `mode: "shadow"` in the authority's own `config.json`, not only the laptop's, and the authority host's alias must resolve to `mini` (`rw threads whoami`; write `mini` to `~/.local/state/thread-mirror-v2/host-alias` if its hostname differs). Until then the laptop's spool grows and nothing is lost.
 - R6 Seen from the authority, a thread whose controller is the laptop has journal text only (`fresh: false`), because the authority never connects to the laptop.
+
+## Revision 2026-11-24: heavy roots and the shared control plane
+
+Investigation and spec work only, done before P2 starts. Two problems were raised by the curator brief and answered by Kalem on 2026-11-24. Codes continue the numbering above: findings `F4`-`F9` (the build review used `F1`-`F3`), decisions `D9`-`D17`, risks `R7`-`R10`. Open decisions for Kalem are `K1`-`K4` at the end. Measurements are from 2026-11-22, laptop on the Tailscale route, mini probed read-only.
+
+### Intent (verbatim, condensed from the brief and the answers)
+
+1. "Heavy roots that aren't git repos. Today, handoff works on parent directories. Some roots aren't git repos at all, or they depend on large ignored data. For example `/Users/admin/Developer/decompilation` on the mini has git-ignored apps it can't work without. Work out how mirroring should handle roots like this." Answer: a manifest, whose "purpose is an ignore list of heavy, rebuildable matter kept OUT of mirroring (maybe node_modules, maybe LFS objects, Pods, decompilation snapshots and Ghidra DBs). The host that needs them rebuilds on demand (pnpm install, git lfs pull, etc.). Mirroring stays fast and never overwhelms a host's storage. Treat 'ignore and rebuild on demand' as the general rule. It must never require editing .gitignore files across repos." Placement: per directory, or "global in dotfiles: one file mapping directories to custom ignore lists, shared by both hosts through dotfiles main, in the style of `file-mentions/.config/file-mentions/ignore`", keyed so it resolves on both hosts, with worktrees inheriting their repo's entry. The curator leans global. "decompilation: Kalem merges the two diverged copies once by hand; the manifest then excludes snapshots and Ghidra DBs." Submodules: yes, in P2.
+2. "A shared tmux control plane. Every host sees the same session picker, the same statuses and the same handoff actions, and the laptop is just one client among several over Tailscale. From any host he could pull control of a thread back. For panes that another host owns, work out whether attaching over SSH or a view-only mirror is better. Personal agents would plug in at the same level of abstraction a human uses: read statuses, inject prompts, pull or confirm handoffs and ownership, without reading tmux directly." Answers: laptop as an outbound-only client, SSH as a manual fallback; CLI first, cross-host rows in the laptop picker, a mini picker deferred; `rw threads send` is the injection verb. "Keep the tooling generic, with nothing specific to Grok Bot." Both problems de-risked, not gold-plated.
+
+### Findings
+
+- F4 decompilation is refused today, not merely heavy. It is a git root with two submodules (`lib/rea`, `lib/FairPlayed`), and `libexec/sync/handoff:277-285` refuses any root with a gitlink before touching anything. It has never been handed off. Kalem works it on the mini through visit panes (three soft switches on 2026-11-22, all switched back at 19:17) on a copy cloned separately there. The two copies have diverged: the laptop's history contains the mini's commits plus six more (laptop HEAD `30c5f96`, mini HEAD `1f1bc0e`, no `origin` on either side), and the ignored `apps/` trees differ in both directions. The mini's commits say its live-capture lane is single-host on the mini. Sizes: laptop 8.4 GB in all, 5.6 GB git-ignored `apps/*/`, 2.3 GB tracked (the submodules included), 0.5 GB `.git`; mini 3.5 GB, 2.5 GB ignored. Of the ignored set the hand-written work product (`apps/*/source`, `learnings`, `ledger.md`, `README.md`, `decompilation.md`) is 6 MB on the laptop and 5.5 MB on the mini. The rest is dated immutable snapshots (ipa and decrypted payloads: 2.9 GB laptop, 2.4 GB mini) and regenerable Ghidra project databases (2.1 GB, laptop only: `apps/*/scripts/work-*/ghidra-proj`). The `FairPlayed` submodule holds 512 MB of ignored decrypted output (`FairPlayed/out`).
+- F5 content-engine worktrees are the other real case. The ignored set is 90 to 98 percent of each worktree (4 to 18 GB each; `main` has 7.9 GB of `node_modules` across 130 collapsed ignored entries). Today's rsync channel copies all of it on every handoff. The pieces that are expensive to rebuild are small and already named by the picker's heavy table (`picker/inspect/heavy.go`): Pods 438 MB, LFS models 194 MB. Env files total 108 KB.
+- F6 nothing else hosts threads. pi sessions in the last 14 days by root: dotfiles 44, idol-app 23, decompilation 21, content-engine/agentic-harness 7. The other large roots host no threads and must never be mirrored: `tools` (1.3 GB, provisioned identically on both hosts by `make rea`), `ghidra_proj` (2.5 GB of Ghidra repositories on the mini only), `brain` (4.2 GB Obsidian vault), content-engine fixture backups (1.1 GB), `ente` (855 MB, all tracked).
+- F7 costs are fine; the walk is the problem. The link was Tailscale direct: 11 MB/s up, 19 MB/s down. A first full copy of decompilation is about 12 minutes; its work product about one second. `git status --ignored=matching` takes about 0.1 s on both heavy roots, so the 30 s reconcile loop is cheap. What costs is the rsync channel walking what it is told to include.
+- F8 stale ownership record. The laptop holds `owned/295105254/record.json` for `~/Developer/idol-app` with `owner: worker`, 19 endpoint ids and zero live endpoints; on the mini `~/Developer/idol-app` is now a symlink to `~/Developer/decompilation` and `~/Developer/rea` a symlink into its `lib/rea`. The record no longer describes anything real. The picker and `rw status` still call the root remote.
+- F9 control-plane topology today. The laptop reaches the mini. The mini cannot reach the laptop (its key is not in the laptop's `authorized_keys`, though the laptop's sshd is up). The personal-agent box's key is authorized on both Macs; the mini cannot reach that box. The mini has no outer tmux, only hidden `rw-*` sessions, and its server was not running. The cross-host status layer already exists: in shadow mode every host's events land in the authority journal, so `rw threads watch` and `show` are already the shared read path, and `libexec/remote-state` already streams a worker pane's `@agent_*` onto its laptop pane.
+
+### Decisions: heavy roots
+
+#### D9 One global mirror-ignore file in dotfiles
+
+The manifest is `tmux/local-plugins/tmux-remote-workspaces/mirror-ignore`, beside `config.json`, tracked in dotfiles and present on both hosts through the `~/.config/tmux` link. Placement b was chosen over a per-directory file because: both hosts already share dotfiles main; one file is one place to iterate; linked worktrees inherit their repo's entry with no copying and no `/new-worktree` step; nothing is written into any repository, so no `.gitignore` edits and no untracked file that git tools would see; and the hard exclusions the design listed under "Source generations" become data in this file instead of code. Its cost is that a change must reach the other host by `git pull` of dotfiles (R7).
+
+Format, gitignore syntax inside sections, comments allowed, in the style of `file-mentions/.config/file-mentions/ignore`:
+
+```text
+# Paths kept out of the source mirror. Patterns are relative to the root
+# (the worktree top or the plain folder) and apply only to files the git
+# channel does not carry: the gitignored set of a git root, the whole tree
+# of a plain root. Tracked and untracked files always travel.
+[*]
+node_modules
+.next
+dist
+build
+target
+Pods
+DerivedData
+.venv
+venv
+
+[github.com/kalem-edlin/content-engine]
+packages/native-tools/ios/Models
+
+[~/Developer/decompilation]
+apps/*/snapshots
+**/ghidra-proj
+lib/FairPlayed/FairPlayed/out
+lib/FairPlayed/FairPlayed/build
+lib/FairPlayed/FairPlayed/payload
+```
+
+Section keys resolve identically on both hosts:
+
+- `[*]` applies to every root.
+- `[<host>/<owner>/<repo>]` is the normalized `origin` of the root's repository (`rw_git_remote_identity`, `scripts/common.sh:862-885`). Every worktree of that repository matches, on either host, because linked worktrees share the remote. This is how worktrees inherit.
+- `[~/<path>]` is a home-relative root, rw's existing `root_rel`. It matches that root and any root under it, on either host whatever the home directory. It is the key for plain folders and for repositories with no `origin` (decompilation today).
+
+Rules are concatenated in file order (`[*]` first, then every matching section), last match wins, `!` negates, as in gitignore. A pattern never excludes a tracked or untracked file: the git channel is not consulted and the mirror cannot lose a file the owner's git sees. `rw threads mirror-rules <root>` (internal, read-only) prints the merged rule list and the entries it matches, for diagnosis and tests. A generation records the manifest's content fingerprint so a reader can tell which rules built it.
+
+#### D10 Ignore and rebuild on demand, with a size cap
+
+Anything the manifest excludes stays where it is and is never deleted on either side; the controlling host rebuilds or fetches it when a thread needs it (`pnpm install`, `git lfs pull`, a Ghidra re-run). rw does not run the rebuild: "consume, never provision" holds. On resume the materializer prints one line into the resumed pane naming the excluded top-level entries that are absent on this host, for example `rw: excluded by mirror-ignore and absent here: node_modules, apps/expo/ios/Pods`, so the agent or user knows what to rebuild. An excluded path is host-local by definition; a project that depends on knowing where such material lives records that in its own notes, as the decompilation ledgers do.
+
+The cap: a first generation whose byte count exceeds `thread_mirroring.first_generation_cap_bytes` (default 1 GiB) is refused. The refusal lists the ten largest contributors, so the fix is usually a manifest line rather than a confirmation. `prefix e` shows the refusal and a confirming row; the CLI needs `--allow-size`. Later generations are deltas and uncapped. The cap counts the whole first generation (tracked, untracked and included ignored bytes), since `ente` shows a tracked tree can be the heavy part.
+
+#### D11 Submodules travel as nested roots
+
+A root with gitlinks is no longer refused. Each submodule checkout is carried by the git channel as a nested root inside the same generation: its own bundle, staged and unstaged patches, untracked tar and gitlink commit, recursively for nested submodules, under its superproject-relative path. The destination materializes the checkout under the superproject's `.git/modules/<name>` without `git submodule update`, so no network is needed; a destination that lacks the module gets a full-history bundle. Manifest rules address submodule content by superproject-relative path, as the decompilation section above does. A submodule whose checkout is missing on the owner (not initialized) is mirrored as its gitlink only, and the destination is told so in the resume line of D10.
+
+#### D12 Host-bound roots are never mirrored
+
+A root listed under `thread_mirroring.never_mirror` (home-relative, default `["Developer/tools", "Developer/ghidra_proj"]`) or whose repository sits inside such a root cannot hold a thread record with a source generation; a thread started there is status-only and `rw threads take` refuses it with exit 7. Provisioned toolchains and Ghidra repositories (which Ghidra locks while open) belong to the host that made them. This replaces the earlier "pin to a single host" option: the only pinning is "this is never mirrored", and visiting it (soft switch) stays the way to work on it from elsewhere.
+
+### Decisions: shared control plane
+
+The verdict asked for by the brief: this extends the spec. D2 (authority-owned control records), D5 (handoff as an epoch and lock transfer), D7 (journal and `watch` as the one read path) and D8 (semantic status) already describe a control plane whose state lives on the authority; what was missing is a read model, a way to request control and prompts from a host that is not the controller, and the laptop behaving as a client of that state. The one direction change is to `docs/tmux-remote-workspaces.md`, "Local first": the laptop tmux server stops being the only visible coordination layer and becomes one client of the authority's thread feed. Nothing below adds a second source of truth or a second status path.
+
+#### D13 The laptop is an outbound-only control client
+
+One long-lived process per tmux server lifetime, `rwthreads.py client`, started by the plugin entry (`tmux-remote-workspaces.tmux`) when the mode is `shadow` or `control` and never in `off`. It holds one `ssh <authority> rw threads watch --control --host <alias>` stream with the keepalive options of I16 and reconnects with capped backoff. On every connect it flushes the publisher spool (closing R2's gap: an event spooled while offline no longer waits for the next hook event), then acts on records addressed to this host: `take` requests (D15) and `send` prompts (D16). It writes a heartbeat to the authority (`hosts/<alias>.json`: `last_seen`, `client_pid`, `tmux_server_pid`) at most once a minute while connected, and mirrors the authority's thread feed into `thread-mirror-v2/feed.json` locally (D14). The authority runs the same client in process for threads it controls itself. The authority never connects to a client host; R6 stands. A request for an offline host stays pending on the authority and is visible as such; nothing times out into a second controller (D2). SSH from another host or an agent into the laptop remains possible where a key is authorized and is the manual fallback, not a path rw depends on.
+
+#### D14 Thread read model and picker rows
+
+`rw threads list [--json] [--host <alias>] [--root <path>] [--status <s>]` runs on the authority (relayed from a client host as `watch` is) and prints one row per thread: `thread_id`, `provider`, `root`, `controller`, `status`, `status_age_seconds`, `last_activity_at`, `pinned`, `pending` (a take or send record, when present), `caller_tag`, `generations` (whether a complete source and conversation generation exist, and their ages) and the controller's pane binding (session name, window and pane index) where known. This is the feed the client mirrors into `feed.json`, and it is the only data the picker needs.
+
+The laptop picker gains remote-thread rows. It reads `feed.json` as it reads `owned/*/record.json` today (one file read, no process, no ssh, D111 precedent). A thread whose controller is another host and which has no pane on this server appears as a row under the worktree of its root when that worktree exists here, otherwise as a bare row, with the status chip and age from the feed and a grey "stale" marker when the feed is older than two heartbeats. Actions on such a row: `enter` attaches when D17 allows it, otherwise views; `v` views (`rw threads show` in a popup); `T` requests control (`rw threads take --to <this host>`). Keys are proposals for the picker's own doc; `v` and `T` are unbound today. The mini picker is deferred (Q4): the CLI is the surface on a non-laptop host for now.
+
+#### D15 `rw threads take`: control requests from any host
+
+```text
+rw threads take <id> --to <host-alias> [--when idle|now]
+rw threads cancel <id>
+```
+
+`take` writes a pending record on the thread at the authority: `{action: "take", to, requested_by (host alias, plus caller tag when given), requested_at, when}`. Nothing moves until the current controller's client sees it. The controller then runs the accepted handoff sequence (steps 3 to 7 under "Handoff sequence"): quiesce at a turn boundary (`idle`, the default) or interrupt the turn (`now`), transfer epoch and locks, let the destination materialize and resume. A take whose destination lacks a complete generation fails as D5 says, with the error on the record. `/remote-handoff to <alias>`, `/remote-handoff back` and `rw request handback` become callers of `take` in control mode, so there is one transfer path. Hosts are the authority alias, the worker aliases in `config.json` and each client's persisted alias (I3). Whether an agent-initiated take needs a human confirmation is K1.
+
+#### D16 `rw threads send`: the prompt-injection verb
+
+```text
+rw threads send <id> --prompt-file - [--when idle|now] [--ttl <seconds>]
+```
+
+`send` stores a prompt record on the authority (`{prompt_id, thread_id, text, requested_by, requested_at, when, ttl}`; text capped at 64 KiB, data only, never interpreted). The controller's client delivers it to the agent's pane through the provider adapter with bracketed paste and one Enter, the mechanics the focus-agents skill performs by hand today (`grokbot/skills/focus-agents/SKILL.md`, section 3, which calls this "a stopgap until the dotfiles prompt-injection command exists"). Delivery waits for the thread to leave `working` unless `--when now`. The resulting Working event carries `prompt_id`, which is how a consumer learns its prompt landed; an undelivered prompt expires after its TTL (default 24 h) with `expired` on the record. `send` refuses a thread with no live pane binding (exit 44) and never creates one. This is the curator's accepted D5 command, generic to any consumer.
+
+#### D17 Attach when SSH exists, view otherwise
+
+For a pane another host controls: attach over SSH when this host can reach the controller (today the laptop reaching the mini), through the existing visit endpoint and hidden `rw-*` session, so there is one attach mechanism. View-only means `rw threads show` on demand (transcript or journal text, with `fresh`), which works for every thread from every host and while the controller is asleep. No streamed terminal mirror is added: it would be a third status path, it would scrape panes against D7 and D8, and `remote-state` already carries the one pane fact the picker needs. Consequence: a laptop-controlled thread seen from the mini or by an agent is view-only, which is what F9's topology allows without authorizing new inbound keys.
+
+### Amendments to the accepted sections
+
+- "Source generations", hard exclusions: the list moves into the `[*]` section of `mirror-ignore` (D9); the code keeps only the rule that `.git`, rw staging, backups and prior generations never travel. "Include ignored source and environment files unless they match a hard exclusion" stands, with the manifest as the exclusion source.
+- "Handoff sequence": step 2 is now "record a pending take" (D15); the sequence is unchanged.
+- "Failure behavior" gains: **First generation over the cap:** refuse, list contributors, require confirmation. **Take for an offline host:** stays pending and visible, never expires into a transfer. **Prompt undeliverable:** expires by TTL, recorded on the prompt record.
+- Configuration gains `first_generation_cap_bytes` (1073741824), `never_mirror` (`["Developer/tools", "Developer/ghidra_proj"]`) and `client_heartbeat_seconds` (60) under `thread_mirroring`.
+- The P1 contract's I3 host alias is also the address of a client host for `take`, `send` and heartbeats.
+
+### Phase changes
+
+P2 adds: `mirror-ignore` parsing and the merged-rule command (D9); the cap and the resume notice (D10); nested submodule channels (D11); `never_mirror` (D12); the laptop client in shadow mode, limited to spool flush, heartbeat and the feed (D13, D14); `rw threads list`; picker remote rows with `v` only. Proof added to P2:
+
+- a throwaway repo with `[*]`, a repo-identity section and a home-relative section yields the same merged rules on both hosts, and a worktree inherits its repo's section without any file in the worktree;
+- excluded entries are absent from the generation and untouched on both sides, tracked and untracked files are never excluded, and the resume notice names exactly the absent excluded entries;
+- a first generation over the cap is refused with its contributors, `--allow-size` passes, a later delta is uncapped;
+- a root with a dirty nested submodule round-trips the superproject and the submodule, a missing module arrives as a full bundle, and the gitlink matches on both sides;
+- a `never_mirror` root gets status only and `take` refuses it;
+- the client flushes a spool left from an offline period on connect, heartbeats appear on the authority, `feed.json` reflects the journal within one event, and the picker shows a remote-thread row from the feed with no process spawned.
+
+P3 adds: `take` and `cancel` (D15) with `/remote-handoff` and `rw request handback` as callers; attach-or-view on remote rows (D17). Proof added: a take issued from the authority host moves a laptop-controlled throwaway thread when the laptop client connects and leaves it pending while the laptop is off; a take from a non-controller client host works the same way; `cancel` withdraws a pending take; a take on a thread without a complete destination generation fails with the error on the record; the `rw-*` attach path from a remote row reuses a visit endpoint.
+
+P4 adds: `send` (D16). Proof added: a prompt sent from the authority and from a consumer over SSH lands in the controller's pane as one message, the following Working event carries its `prompt_id`, `--when idle` waits out a working turn, a prompt for an offline laptop is delivered on reconnect inside its TTL and expires outside it, and the hook and `watch` need no change for a consumer to observe delivery.
+
+### Risks recorded
+
+- R7 Manifest drift between hosts: the mini reads its own dotfiles checkout, so a rule added on the laptop takes effect there only after `git pull`. The generation's manifest fingerprint makes the mismatch visible; `rw doctor` should report differing fingerprints. Accepted for the prototype.
+- R8 A pattern typo can exclude work product (a too-broad `out` rule, say). Excluded files are never deleted on either side, so the loss is "not mirrored", caught by the resume notice. The merged-rule command is the check before the first handoff of a root.
+- R9 `send` is only as safe as the adapter's paste: a prompt that the agent's TUI interprets as keys would be a delivery bug, not a mirroring one. The adapter must use bracketed paste and a single Enter, and the test suite must include a multi-line prompt with leading slashes and control characters stripped.
+- R10 The laptop client is a new long-lived process per tmux server. If it dies, nothing is lost (the spool, requests and prompts wait on the authority), but takes and sends for the laptop stall silently until the next tmux start. `rw doctor` and the status chip should show client liveness.
+
+### Open decisions for Kalem
+
+- K1 Agent-initiated `take`: honor it at once (the requester is authenticated by SSH, and the curator's 2026-11-21 note grants prompt permission), or require a human confirmation in `prefix e` before a thread leaves the laptop. Recommendation: honor at once, with `cancel` available, and revisit after the P4 consumer trial.
+- K2 Default `[*]` rules: the list in D9 is the design's hard exclusions plus Pods and DerivedData. Whether LFS objects are excluded by default (fetch on demand, replacing today's `--check-lfs` snapshot of the whole `.git/lfs/objects`) is undecided; the content-engine section excludes only the models directory. Recommendation: exclude LFS objects by default and rely on `git lfs pull` on the controller.
+- K3 The one-time decompilation merge is Kalem's, by hand, before its first generation (F4). After it, the stale `idol-app` record (F8) needs `rw reclaim --force` or `rw forget` on the laptop and the symlinks on the mini need a decision; rw must not guess.
+- K4 Client host naming: the laptop's persisted alias is derived from a hostname that flips (`host-alias`, I3). A fixed `thread_mirroring.self_alias` (for example `laptop`) would make `take --to laptop` stable. Recommendation: add it.
