@@ -91,6 +91,7 @@ PLUGIN_DIR = os.path.dirname(
 # Sibling P2 modules (libexec/threads/*.py) get this module injected as `rt`
 # instead of importing the script a second time.
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import mirror_rules  # noqa: E402
 import mirror_store  # noqa: E402
 import mirror_transport  # noqa: E402
 
@@ -110,6 +111,7 @@ def _bind_siblings():
     me = sys.modules.get(__name__)
     if me is None or getattr(me, "_bind_siblings", None) is not _bind_siblings:
         me = _Self()
+    mirror_rules.rt = me
     mirror_store.rt = me
     mirror_transport.rt = me
     mirror_transport.ms = mirror_store
@@ -2318,6 +2320,12 @@ commands:
       Latest user-visible assistant text, its source and freshness.
   pin <id> | unpin <id>
       Retention only; neither takes control nor starts an agent.
+  mirror-rules <root> [--json]            (internal, local, read-only)
+      The merged mirror-ignore rules for a root and the entries they match.
+  eligibility <root> [--json]             (internal)
+      Whether a root is mirrored or status-only (never_mirror).
+  mirror-now <id> --allow-size            (internal)
+      Confirm a first generation over the size cap; never takes control.
 
 exit codes: 0 ok, 1 failure, 6 authority unreachable, 7 mode off or not
   built, 10 one-shot cursor expired, 44 unknown thread, 64 usage.
@@ -2456,6 +2464,12 @@ def main(argv):
         return mirror_transport.cmd_mark_complete(env, args)
     if cmd == "reconcile-mirrors":
         return cmd_reconcile_mirrors(env, args)
+    if cmd == "mirror-rules":
+        return mirror_rules.cmd_mirror_rules(env, args)
+    if cmd == "eligibility":
+        return mirror_rules.cmd_eligibility(env, args)
+    if cmd == "mirror-now":
+        return mirror_rules.cmd_mirror_now(env, args)
     err("unknown command: %s" % cmd)
     sys.stderr.write(USAGE)
     return EX_USAGE
