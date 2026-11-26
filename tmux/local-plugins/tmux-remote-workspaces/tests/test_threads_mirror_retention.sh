@@ -134,12 +134,33 @@ echo archived >"$A_STATE/conversation-archive/payloads/claude/arch-sess/$(printf
 mkdir -p "$AHOME/Developer/live-ws" && echo precious >"$AHOME/Developer/live-ws/work.txt"
 
 # --- the expected outcome ------------------------------------------------------------
+# Outside retention only the current generation stays; a retained mirror
+# keeps its current generation and the one before it (thinning).
 expect=()
-for t in "$T_OLD" "$T_OLDP"; do
-  d="$(conv_dir "$t")"
+out_of_retention() { # <dir>: every generation but the current one
+  local d="$1" g
   for g in $(gens_of "$d" | grep -v "^$(cur_gid "$d")$"); do expect+=("$d/generations/$g"); done
-done
-expect_gens=("${expect[@]}" "$ROLD/generations/$X1")
+}
+thinned() { # <dir>: every generation but the current one and its predecessor
+  local d="$1" g prev
+  prev="$(gens_of "$d" | grep -v "^$(cur_gid "$d")$" | tail -n1)"
+  for g in $(gens_of "$d" | grep -v "^$(cur_gid "$d")$" | grep -v "^$prev$"); do expect+=("$d/generations/$g"); done
+}
+# 40 days earlier every thread is retained: every mirror is thinned
+# (the forged generation X1 is the oldest of its root, so it goes too).
+for t in "$T_OLD" "$T_OLDP" "$T_REC" "$T_WORK" "$T_PIN"; do thinned "$(conv_dir "$t")"; done
+for r in "$R_OLD" "$R_REC" "$R_WORK" "$R_PIN"; do thinned "$(root_dir "$r")"; done
+expect_clock=("${expect[@]}")
+# A submodule unit's tree lists an object no superproject tree lists: the
+# object must survive every pass (it is part of the current generation).
+SHA_UNIT="$(printf 'used-only-by-a-submodule-unit' | shasum -a 256 | cut -d' ' -f1)"
+CUR_OLD="$(cur_gid "$ROLD")"
+mkdir -p "$ROLD/generations/$CUR_OLD/submodules/lib/x/.git"
+printf '{"entries":[{"path":"u.txt","type":"file","mode":"644","sha256":"%s"}]}\n' "$SHA_UNIT" \
+  >"$ROLD/generations/$CUR_OLD/submodules/lib/x/.git/tree.json"
+printf 'used-only-by-a-submodule-unit' >"$ROLD/object-store/files/$SHA_UNIT"
+chmod 600 "$ROLD/object-store/files/$SHA_UNIT" "$ROLD/generations/$CUR_OLD/submodules/lib/x/.git/tree.json"
+chmod 700 "$ROLD/generations/$CUR_OLD/submodules" "$ROLD/generations/$CUR_OLD/submodules/lib" "$ROLD/generations/$CUR_OLD/submodules/lib/x" "$ROLD/generations/$CUR_OLD/submodules/lib/x/.git"
 expect_objs=("$ROLD/object-store/files/$SHA_ONLY" "$ROLD/object-store/files/$SHA_ORPHAN")
 sorted() { printf '%s\n' "$@" | LC_ALL=C sort; }
 
@@ -155,10 +176,36 @@ inventory >"$SANDBOX/inv-before"
 
 # === pass 0: forty days earlier every thread is still within recent_days ===========
 out="$(auth_rw prune-mirrors --now $((NOW - 40 * DAY)) --json)"
-eq "clock: 40 days earlier the old threads were still recent: nothing is removed" "$(jq -c '.removed' <<<"$out")" "[]"
+eq "clock: 40 days earlier every thread is retained: exactly the thinning is removed" "$(jq -r '.removed[]' <<<"$out")" "$(sorted "${expect_clock[@]}")"
 eq "clock: ...the retained set says why" "$(jq -c '[.kept.threads["'"$T_OLD"'"], .kept.threads["'"$T_WORK"'"], .kept.threads["'"$T_PIN"'"]]' <<<"$out")" '["recent","working","pinned"]'
+check "clock: the forged oldest generation went with the thinning" test ! -e "$ROLD/generations/$X1"
+for d in $(for t in "$T_OLD" "$T_OLDP" "$T_REC" "$T_WORK" "$T_PIN"; do conv_dir "$t"; echo; done; for r in "$R_OLD" "$R_REC" "$R_WORK" "$R_PIN"; do root_dir "$r"; echo; done); do
+  eq "clock: ${d#"$A_STATE/mirrors/"} keeps two generations" "$(ngen "$d")" "2"
+done
+eq "clock: the current generations are exactly as before" "$(find "$A_STATE/mirrors" -name current.json -exec cksum {} + | LC_ALL=C sort | cksum)" "$SUM_CURRENT"
 inventory >"$SANDBOX/inv-zero"
-check "clock: ...and the mirrors are untouched" cmp -s "$SANDBOX/inv-before" "$SANDBOX/inv-zero"
+eq "clock: nothing outside the removed paths changed" "$(inventory | /usr/bin/python3 -c '
+import sys, json
+before = set(open(sys.argv[1]).read().split("\n"))
+after = set(sys.stdin.read().split("\n"))
+removed = json.loads(sys.argv[2])
+root = sys.argv[3]
+gone = sorted(before - after)
+gids = {r.rsplit("/", 1)[1] for r in removed if "/generations/" in r}
+bad = [p for p in gone if not any(("%s/%s" % (root, p[2:])) == r or ("%s/%s" % (root, p[2:])).startswith(r + "/") for r in removed)
+       and not any(("/object-store/git/refs/gen/" + g) in p for g in gids)
+       and not p.endswith("/object-store/git/refs/gen")]
+print("added=%d unexplained=%d" % (len(after - before), len(bad)))
+' "$SANDBOX/inv-before" "$(jq -c .removed <<<"$out")" "$A_STATE/mirrors")" "added=0 unexplained=0"
+cp "$SANDBOX/inv-zero" "$SANDBOX/inv-before"
+
+# Pass A, at the real now: the old unpinned threads and their root fall out
+# of retention and keep only their current generation; retained mirrors are
+# not thinned further (they already hold exactly two).
+expect=()
+for t in "$T_OLD" "$T_OLDP"; do out_of_retention "$(conv_dir "$t")"; done
+out_of_retention "$ROLD"
+expect_gens=("${expect[@]}")
 
 # === pass A: default object grace: every generation goes, young objects stay ==========
 out="$(prune)"
@@ -175,17 +222,26 @@ eq "A: the current generations are exactly as before" "$(find "$A_STATE/mirrors"
 for t in "$T_OLD" "$T_OLDP"; do
   eq "A: $t keeps one conversation generation, the current one" "$(gens_of "$(conv_dir "$t")" | paste -sd, -)" "$(cur_gid "$(conv_dir "$t")")"
 done
-eq "A: the retained, working and pinned mirrors are untouched" "$(for t in "$T_REC" "$T_WORK" "$T_PIN"; do cksum_tree "$(conv_dir "$t")"; done | cksum)/$(for r in "$R_REC" "$R_WORK" "$R_PIN"; do cksum_tree "$(root_dir "$r")"; done | cksum)" "$SUM_KEPT"
-eq "A: the root pinned via another thread keeps all four generations" "$(ngen "$(root_dir "$R_PIN")")" "4"
-eq "A: the old root's incremental chain stays (every generation is a base of the current)" "$(gens_of "$ROLD" | paste -sd, - | tr -cd ',' | wc -c | tr -d ' ')" "3"
-check "A: the chain's oldest generation is still there" test -d "$ROLD/generations/$GOLD"
+for t in "$T_REC" "$T_WORK" "$T_PIN"; do
+  d="$(conv_dir "$t")"
+  eq "A: retained conversation $t is thinned to its current generation and the one before" "$(ngen "$d")" "2"
+  check "A: ...the current one among them" test -d "$d/generations/$(cur_gid "$d")"
+done
+for r in "$R_REC" "$R_WORK" "$R_PIN"; do
+  eq "A: retained root $r is thinned to two generations" "$(ngen "$(root_dir "$r")")" "2"
+done
+eq "A: the old root keeps only its current generation (a base is not a dependency)" "$(gens_of "$ROLD" | paste -sd, -)" "$(cur_gid "$ROLD")"
+check "A: the chain's oldest generation is gone" test ! -d "$ROLD/generations/$GOLD"
+eq "A: its git refs/gen refs went with the removed generations" "$(git -C "$ROLD/object-store/git" for-each-ref "refs/gen/$GOLD/" | wc -l | tr -d ' ')" "0"
+check "A: the current generation's refs are still there" test "$(git -C "$ROLD/object-store/git" for-each-ref "refs/gen/$(cur_gid "$ROLD")/" | wc -l | tr -d ' ')" -gt 0
+SUM_KEPT="$(for t in "$T_REC" "$T_WORK" "$T_PIN"; do cksum_tree "$(conv_dir "$t")"; done | cksum)/$(for r in "$R_REC" "$R_WORK" "$R_PIN"; do cksum_tree "$(root_dir "$r")"; done | cksum)"
 eq "A: rejected payloads untouched" "$(cksum_tree "$(conv_dir "$T_OLD")/rejected")/$(cksum_tree "$(root_dir "$R_OLD")/rejected")" "$SUM_REJECTED"
 eq "A: the neutral archive untouched" "$(cksum_tree "$A_STATE/conversation-archive")" "$SUM_ARCHIVE"
 eq "A: live workspaces and provider stores untouched" "$(cksum_tree "$AHOME/Developer/live-ws")/$(cksum_tree "$AHOME/Developer/r-old")/$(cksum_tree "$AHOME/.claude/projects")" "$SUM_LIVE"
 eq "A: the bare git object store keeps every object" "$(find "$ROLD/object-store/git/objects" -type f | wc -l | tr -d ' ')" "$SUM_GIT"
 eq "A: the mirror index lost exactly the removed conversation generations" "$(jq -c '.generations | keys' "$A_DIR/mirror-index/conversations/$T_OLD.json")" "[\"$(cur_gid "$(conv_dir "$T_OLD")")\"]"
 eq "A: ...and the removed source generation" "$(jq -r --arg g "$X1" '.generations | has($g)' "$IDX_OLD")" "false"
-eq "A: ...and kept the chain" "$(jq -r '.generations | length' "$IDX_OLD")" "4"
+eq "A: ...and the rest of the chain" "$(jq -r '.generations | length' "$IDX_OLD")" "1"
 eq "A: the index keeps its current pointer" "$(jq -r .current "$IDX_OLD")" "$(cur_gid "$ROLD")"
 eq "A: nothing outside the removed paths changed" "$(inventory | /usr/bin/python3 -c '
 import sys, json
@@ -195,7 +251,10 @@ removed = json.loads(sys.argv[2])
 root = sys.argv[3]
 gone = sorted(before - after)
 added = sorted(after - before)
-bad = [p for p in gone if not any(("%s/%s" % (root, p[2:])) == r or ("%s/%s" % (root, p[2:])).startswith(r + "/") for r in removed)]
+gids = {r.rsplit("/", 1)[1] for r in removed if "/generations/" in r}
+bad = [p for p in gone if not any(("%s/%s" % (root, p[2:])) == r or ("%s/%s" % (root, p[2:])).startswith(r + "/") for r in removed)
+       and not any(("/object-store/git/refs/gen/" + g) in p for g in gids)
+       and not p.endswith("/object-store/git/refs/gen")]
 print("added=%d unexplained=%d" % (len(added), len(bad)))
 ' "$SANDBOX/inv-before" "$(jq -c .removed <<<"$out")" "$A_STATE/mirrors")" "added=0 unexplained=0"
 eq "A: no journal line, no hook, nothing written by retention" "$(journal_sum)" "$JSUM"
@@ -213,7 +272,8 @@ for o in "${expect_objs[@]}"; do check "B: gone: ${o##*/}" test ! -e "$o"; done
 check "B: the freed bytes count a hard-linked object once" test "$(jq -r .bytes_freed <<<"$out")" -eq "$(( $(printf 'only-used-by-the-forged-generation' | wc -c) + $(printf 'orphan-object-nobody-lists' | wc -c) ))"
 CURO="$ROLD/object-store/files"
 check "B: every object the current generation lists is still in the store" bash -c 'for s in $(jq -r ".entries[] | select(.type==\"file\") | .sha256" "$1/generations/$2/tree.json"); do [ -f "$3/$s" ] || exit 1; done' _ "$ROLD" "$(cur_gid "$ROLD")" "$CURO"
-check "B: every kept base generation's objects are too" bash -c 'for g in "$1"/generations/*; do for s in $(jq -r ".entries[] | select(.type==\"file\") | .sha256" "$g/tree.json"); do [ -f "$2/$s" ] || exit 1; done; done' _ "$ROLD" "$CURO"
+check "B: the submodule unit's object survives" test -f "$ROLD/object-store/files/$SHA_UNIT"
+check "B: every kept generation's objects are too" bash -c 'for g in "$1"/generations/*; do for s in $(jq -r ".entries[] | select(.type==\"file\") | .sha256" "$g/tree.json"); do [ -f "$2/$s" ] || exit 1; done; done' _ "$ROLD" "$CURO"
 eq "B: the current generations are exactly as before" "$(find "$A_STATE/mirrors" -name current.json -exec cksum {} + | LC_ALL=C sort | cksum)" "$SUM_CURRENT"
 eq "B: the retained mirrors are untouched" "$(for t in "$T_REC" "$T_WORK" "$T_PIN"; do cksum_tree "$(conv_dir "$t")"; done | cksum)/$(for r in "$R_REC" "$R_WORK" "$R_PIN"; do cksum_tree "$(root_dir "$r")"; done | cksum)" "$SUM_KEPT"
 
@@ -225,7 +285,7 @@ inventory >"$SANDBOX/inv-c2"
 check "C: the tree is byte-for-byte the same list" cmp -s "$SANDBOX/inv-c1" "$SANDBOX/inv-c2"
 out="$(auth_rw mirror-loop --once)"
 eq "C: the loop's own pass also prunes nothing more" "$(jq -c '.prune.removed' <<<"$out")" "[]"
-eq "C: ...and creates no generation of these old threads" "$(ngen "$(conv_dir "$T_OLD")")/$(ngen "$ROLD")" "1/4"
+eq "C: ...and creates no generation of these old threads" "$(ngen "$(conv_dir "$T_OLD")")/$(ngen "$ROLD")" "1/1"
 
 # === retention rules by the fake clock ==============================================
 out="$(prune)"
@@ -237,19 +297,14 @@ eq "clock: ...and retained, though its other thread is not" "$(jq -c '[(.kept.th
 auth_rw unpin "$T_PIN" >/dev/null
 out="$(prune)"
 eq "unpin: the pinned thread and its root are out of retention after 60 idle days (its current generations stay)" "$(jq -c '[(.kept.threads | has("'"$T_PIN"'")), (.kept.roots | has("'"$R_PIN"'"))]' <<<"$out")" "[false,false]"
-eq "unpin: the other threads' mirrors were pruned down to their current generations" "$(ngen "$(conv_dir "$T_PIN")")/$(ngen "$(root_dir "$R_PIN")")" "1/4"
+eq "unpin: its mirrors were pruned down to their current generations" "$(ngen "$(conv_dir "$T_PIN")")/$(ngen "$(root_dir "$R_PIN")")" "1/1"
 check "unpin: the current conversation generation is complete" test -f "$(conv_dir "$T_PIN")/generations/$(cur_gid "$(conv_dir "$T_PIN")")/session.jsonl"
-out="$(RW_THREADS_MIRROR_PRUNE_BASES=0 RW_THREADS_MIRROR_PRUNE_GRACE_SECONDS=0 prune)"
-printf '     with RW_THREADS_MIRROR_PRUNE_BASES=0: removed %s paths, freed %s bytes, %s git refs\n' "$(jq -r '.removed | length' <<<"$out")" "$(jq -r .bytes_freed <<<"$out")" "$(jq -r .refs_removed <<<"$out")"
-eq "bases released: only the current generation of each old root remains" "$(ngen "$ROLD")/$(ngen "$(root_dir "$R_PIN")")" "1/1"
-eq "bases released: its git refs/gen refs went with the removed generations" "$(git -C "$ROLD/object-store/git" for-each-ref "refs/gen/$GOLD/" | wc -l | tr -d ' ')" "0"
-check "bases released: the current generation's refs are still there" test "$(git -C "$ROLD/object-store/git" for-each-ref "refs/gen/$(cur_gid "$ROLD")/" | wc -l | tr -d ' ')" -gt 0
-eq "bases released: the git objects themselves are untouched" "$(find "$ROLD/object-store/git/objects" -type f | wc -l | tr -d ' ')" "$SUM_GIT"
+eq "after every pass the git objects themselves are untouched" "$(find "$ROLD/object-store/git/objects" -type f | wc -l | tr -d ' ')" "$SUM_GIT"
 rm -rf "$SANDBOX/recon-old"
 auth_rw materialize-source "$R_OLD" --dest "$SANDBOX/recon-old" >/dev/null 2>&1
-check "bases released: the only generation left still reconstructs the live tree" bash -c 'diff -r -x .git "$1" "$2" >/dev/null' _ "$AHOME/Developer/r-old" "$SANDBOX/recon-old"
-eq "bases released: the same git history (HEAD) comes back" "$(git -C "$SANDBOX/recon-old" rev-parse HEAD)" "$(git -C "$AHOME/Developer/r-old" rev-parse HEAD)"
-eq "bases released: the retained mirrors are still untouched" "$(for t in "$T_REC" "$T_WORK"; do cksum_tree "$(conv_dir "$t")"; done | cksum)/$(for r in "$R_REC" "$R_WORK"; do cksum_tree "$(root_dir "$r")"; done | cksum)" "$SUM_KEPT2"
+check "the only generation left still reconstructs the live tree" bash -c 'diff -r -x .git "$1" "$2" >/dev/null' _ "$AHOME/Developer/r-old" "$SANDBOX/recon-old"
+eq "the same git history (HEAD) comes back" "$(git -C "$SANDBOX/recon-old" rev-parse HEAD)" "$(git -C "$AHOME/Developer/r-old" rev-parse HEAD)"
+eq "the retained mirrors are still untouched by later passes" "$(for t in "$T_REC" "$T_WORK"; do cksum_tree "$(conv_dir "$t")"; done | cksum)/$(for r in "$R_REC" "$R_WORK"; do cksum_tree "$(root_dir "$r")"; done | cksum)" "$SUM_KEPT2"
 eq "no journal line, no hook through any of it" "$(journal_sum)/$(test -s "$HOOK_LOG" && echo hook || echo none)" "$JSUM/none"
 check "state stays private" p2_assert_private "$A_STATE/mirrors"
 

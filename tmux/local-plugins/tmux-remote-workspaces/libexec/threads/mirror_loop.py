@@ -907,11 +907,6 @@ def retention_view(env, threads, now):
     return keep, roots, pinned_roots
 
 
-def _record(gdir):
-    rec = rt.read_json(os.path.join(gdir, ms.RECORD_NAME))
-    return rec if isinstance(rec, dict) else None
-
-
 def _gen_names(base):
     try:
         names = sorted(os.listdir(os.path.join(base, "generations")))
@@ -921,10 +916,18 @@ def _gen_names(base):
             and not os.path.islink(os.path.join(base, "generations", n))]
 
 
-def _keep_set(env, kind, key, base, names, idx):
-    """Generations that must stay: the current one(s) and, unless
-    RW_THREADS_MIRROR_PRUNE_BASES=0, every base of a kept generation.
-    -> (set, problem or None)."""
+def _keep_set(env, kind, key, names, idx, retained):
+    """Generations that must stay. -> (set, problem or None).
+
+    Always the current one (the only complete resumable generation of this
+    host) and the index's current. A retained conversation or root also
+    keeps the newest superseded generation, so a pull or materialization
+    that read the previous pointer finishes; older superseded generations
+    go, which bounds a hot thread's disk use. A base generation is not a
+    dependency: every generation's tree.json is complete, its content
+    objects stay in object-store/files while a kept tree lists them, and its
+    commits stay reachable from its own refs/gen/<gid> in a store with
+    gc.auto=0."""
     keep = set()
     cur = ms.read_current(env, kind, key)
     if cur is None:
@@ -932,31 +935,38 @@ def _keep_set(env, kind, key, base, names, idx):
     keep.add(cur["generation_id"])
     if idx is not None and idx.get("current"):
         keep.add(idx["current"])
-    if os.environ.get("RW_THREADS_MIRROR_PRUNE_BASES") != "0":
-        todo = list(keep)
-        while todo:
-            gid = todo.pop()
-            rec = _record(os.path.join(base, "generations", gid))
-            b = rec.get("base_generation") if rec else None
-            if isinstance(b, str) and b in names and b not in keep:
-                keep.add(b)
-                todo.append(b)
+    if retained:
+        older = [n for n in names if n not in keep and n < max(keep)]
+        if older:
+            keep.add(older[-1])
     return keep, None
 
 
+def _tree_files(gdir):
+    """Every tree.json of a generation: the superproject's and each
+    submodule unit's (submodules/<path>/.git/tree.json, recursively)."""
+    out = []
+    for dirpath, dirnames, filenames in os.walk(gdir):
+        dirnames[:] = sorted(d for d in dirnames if not (dirpath == gdir and d in ("objects", "git")))
+        if "tree.json" in filenames:
+            out.append(os.path.join(dirpath, "tree.json"))
+    return out
+
+
 def _referenced_objects(base, keep):
-    """sha256 names kept generations need from object-store/files: their
-    tree.json entries and their own objects/. None when unreadable."""
+    """sha256 names kept generations need from object-store/files: the
+    entries of every tree.json they hold (submodule units included) and
+    their own objects/. None when a tree is unreadable."""
     refs = set()
     for gid in keep:
         gdir = os.path.join(base, "generations", gid)
-        tree = rt.read_json(os.path.join(gdir, "tree.json"))
-        if os.path.exists(os.path.join(gdir, "tree.json")) and not (
-                isinstance(tree, dict) and isinstance(tree.get("entries"), list)):
-            return None
-        for e in (tree or {}).get("entries", []):
-            if isinstance(e, dict) and e.get("type") == "file" and isinstance(e.get("sha256"), str):
-                refs.add(e["sha256"])
+        for tpath in _tree_files(gdir):
+            tree = rt.read_json(tpath)
+            if not (isinstance(tree, dict) and isinstance(tree.get("entries"), list)):
+                return None
+            for e in tree["entries"]:
+                if isinstance(e, dict) and e.get("type") == "file" and isinstance(e.get("sha256"), str):
+                    refs.add(e["sha256"])
         with contextlib.suppress(OSError):
             refs.update(n for n in os.listdir(os.path.join(gdir, "objects")) if HEX64_RE.match(n))
     return refs
@@ -985,8 +995,8 @@ def _delete_gen_refs(store_git, gids):
     return n
 
 
-def _prune_one(env, kind, key, grace, dry):
-    """Prune one conversation or root outside retention.
+def _prune_one(env, kind, key, grace, dry, retained=False):
+    """Prune one conversation or root (thinning only, when retained).
     -> {"removed": [paths], "bytes_freed": n, "refs": n, "note": ...}."""
     base = ms.base_dir(env, kind, key)
     names = _gen_names(base)
@@ -995,7 +1005,7 @@ def _prune_one(env, kind, key, grace, dry):
     lock = st.lock() if st is not None else _null_ctx()
     with lock:
         idx = ms.load_index(env, kind, key) if st is not None else None
-        keep, problem = _keep_set(env, kind, key, base, names, idx)
+        keep, problem = _keep_set(env, kind, key, names, idx, retained)
         if problem:
             res["note"] = problem
             return res
@@ -1059,8 +1069,8 @@ def prune_mirrors(env, now=None, threads=None, dry=False):
     and retention"). A thread is retained while working, within recent_days of
     last_activity_at, or pinned; a root while any associated thread is
     retained. For a conversation or root outside retention every non-current
-    generation goes, except generations that are a base of a kept one
-    (RW_THREADS_MIRROR_PRUNE_BASES=0 drops that exception), and so do
+    generation goes; a retained one keeps its current generation and the one
+    before it (see _keep_set); unreferenced
     content objects in object-store/files that no kept generation references
     (younger than RW_THREADS_MIRROR_PRUNE_GRACE_SECONDS, default 600, are
     left: a promotion may be about to reference them). The current
@@ -1097,10 +1107,10 @@ def prune_mirrors(env, now=None, threads=None, dry=False):
         except OSError:
             continue
         for key in keys:
-            if key in retained or not os.path.isdir(os.path.join(top, key)) or os.path.islink(os.path.join(top, key)):
+            if not os.path.isdir(os.path.join(top, key)) or os.path.islink(os.path.join(top, key)):
                 continue
             try:
-                r = _prune_one(env, kind, key, grace, dry)
+                r = _prune_one(env, kind, key, grace, dry, retained=key in retained)
             except (OSError, ValueError) as e:
                 out["notes"]["%s/%s" % (sub, key)] = str(e)
                 continue
