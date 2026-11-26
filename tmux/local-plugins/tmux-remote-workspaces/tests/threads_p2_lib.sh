@@ -21,6 +21,8 @@ P2_COMMANDS=(
   "mirror-loop --once"
   "snapshot-source"
   "materialize-source"
+  "source-status --root-id 1"
+  "record-source-error 00000000-0000-4000-8000-000000000000"
   "snapshot-conversation"
   "materialize-conversation"
   "archive-seed"

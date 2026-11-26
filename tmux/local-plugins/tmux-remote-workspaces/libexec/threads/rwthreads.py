@@ -95,6 +95,7 @@ PLUGIN_DIR = os.path.dirname(
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import mirror_rules  # noqa: E402
 import control_plane  # noqa: E402
+import mirror_source  # noqa: E402
 import mirror_store  # noqa: E402
 import mirror_transport  # noqa: E402
 import mirror_conv  # noqa: E402
@@ -124,6 +125,11 @@ def _bind_siblings():
     mirror_conv.ms = mirror_store
     mirror_conv.mt = mirror_transport
     mirror_conv.register()
+    mirror_source.rt = me
+    mirror_source.ms = mirror_store
+    mirror_source.mt = mirror_transport
+    mirror_source.mr = mirror_rules
+    mirror_source.register()
 
 
 def jdump(obj):
@@ -2365,6 +2371,14 @@ commands:
   client [--tmux-server-pid <pid>]
       Internal: the laptop's control-stream client (spool flush, heartbeat,
       feed.json). Non-authority hosts only.
+  snapshot-source <id> [--allow-size]     (internal, controller host)
+      Capture the thread's root as an atomic source generation.
+  materialize-source <root_id> --dest <dir>   (internal proof seam)
+      Rebuild the local current generation into an explicit sandbox dir.
+  source-status --root-id <rid> | --thread <id>   (internal, authority)
+      Current generation summary, size confirmation and held objects.
+  record-source-error <id>                (internal, authority)
+      Set the thread's error from JSON (or null) on stdin.
 
 exit codes: 0 ok, 1 failure, 6 authority unreachable, 7 mode off or not
   built, 10 one-shot cursor expired, 44 unknown thread, 64 usage.
@@ -2525,6 +2539,14 @@ def main(argv):
         return mirror_conv.cmd_conversation_meta(env, args)
     if cmd == "materialize-conversation":
         return mirror_conv.cmd_materialize_conversation(env, args)
+    if cmd == "snapshot-source":
+        return mirror_source.cmd_snapshot_source(env, args)
+    if cmd == "materialize-source":
+        return mirror_source.cmd_materialize_source(env, args)
+    if cmd == "source-status":
+        return mirror_source.cmd_source_status(env, args)
+    if cmd == "record-source-error":
+        return mirror_source.cmd_record_source_error(env, args)
     err("unknown command: %s" % cmd)
     sys.stderr.write(USAGE)
     return EX_USAGE
