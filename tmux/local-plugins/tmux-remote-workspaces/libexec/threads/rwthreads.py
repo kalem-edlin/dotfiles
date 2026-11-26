@@ -88,6 +88,33 @@ PLUGIN_DIR = os.path.dirname(
 )
 
 
+# Sibling P2 modules (libexec/threads/*.py) get this module injected as `rt`
+# instead of importing the script a second time.
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import mirror_store  # noqa: E402
+import mirror_transport  # noqa: E402
+
+
+class _Self:
+    """This module's globals as attributes, for a loader that did not
+    register the module in sys.modules (tests/threads_unit.py)."""
+
+    def __getattr__(self, name):
+        try:
+            return globals()[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
+def _bind_siblings():
+    me = sys.modules.get(__name__)
+    if me is None or getattr(me, "_bind_siblings", None) is not _bind_siblings:
+        me = _Self()
+    mirror_store.rt = me
+    mirror_transport.rt = me
+    mirror_transport.ms = mirror_store
+
+
 def jdump(obj):
     """Compact one-line JSON. ASCII-only so a lone surrogate cannot break
     the encode and every consumer sees plain bytes."""
@@ -2020,7 +2047,8 @@ def _payload_problems(v, out):
         out.append("payload: must be an object")
         return
     for k, h in v.items():
-        if not isinstance(k, str) or k in ("", ".", "..") or "/" in k or "\x00" in k:
+        if not isinstance(k, str) or "\x00" in k or k.startswith("/") \
+                or any(part in ("", ".", "..") for part in k.split("/")):
             out.append("payload: unsafe name %r" % (k,))
         if not isinstance(h, str) or not HEX64_RE.match(h):
             out.append("payload[%s]: not a sha256 hex" % (k,))
@@ -2378,6 +2406,14 @@ def cmd_prune_journal(env, args):
     return 0
 
 
+def cmd_reconcile_mirrors(env, args):
+    """Internal: crash recovery for staging and generation pointers."""
+    if args:
+        return usage_error("reconcile-mirrors")
+    sys.stdout.write(jdump(mirror_store.reconcile(env, env.is_authority())) + "\n")
+    return 0
+
+
 def main(argv):
     os.umask(0o077)  # every state file 0600, every directory 0700
     env = Env()
@@ -2412,6 +2448,14 @@ def main(argv):
         return cmd_run_hook(env, args)
     if cmd == "prune-journal":
         return cmd_prune_journal(env, args)
+    if cmd == "receive-generation":
+        return mirror_transport.cmd_receive_generation(env, args)
+    if cmd == "fetch-generation":
+        return mirror_transport.cmd_fetch_generation(env, args)
+    if cmd == "mark-complete":
+        return mirror_transport.cmd_mark_complete(env, args)
+    if cmd == "reconcile-mirrors":
+        return cmd_reconcile_mirrors(env, args)
     err("unknown command: %s" % cmd)
     sys.stderr.write(USAGE)
     return EX_USAGE
@@ -2425,6 +2469,8 @@ def _finish(code):
         os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
     return code
 
+
+_bind_siblings()
 
 if __name__ == "__main__":
     try:

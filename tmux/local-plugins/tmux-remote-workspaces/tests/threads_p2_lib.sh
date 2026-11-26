@@ -25,6 +25,10 @@ P2_COMMANDS=(
   "prune-mirrors"
   "watch --control --host laptop"
   "heartbeat"
+  "receive-generation --kind root"
+  "fetch-generation --kind root --key 1"
+  "mark-complete --kind root --key 1 --gid x --host laptop"
+  "reconcile-mirrors"
 )
 
 # p2_install_fakes -- a fake `watchman` on $SANDBOX/bin that appends its argv

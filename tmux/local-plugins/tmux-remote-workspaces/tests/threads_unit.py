@@ -376,7 +376,7 @@ def main():
         ("absolute root", {"root": "/etc"}), ("dotdot root", {"root": "a/../../b"}),
         ("bad base", {"base_generation": "x"}), ("bad host", {"source_host": "a b"}),
         ("unsorted excluded", {"excluded_present": ["b", "a"]}), ("unsorted hosts", {"complete_hosts": ["z", "a"]}),
-        ("bad payload hash", {"payload": {"x": "zz"}}), ("payload path", {"payload": {"a/b": h}}),
+        ("bad payload hash", {"payload": {"x": "zz"}}), ("payload path", {"payload": {"a/../b": h}}), ("payload absolute", {"payload": {"/a": h}}),
         ("bad lfs", {"lfs": {"pointer_files": "1", "unsmudged": False}}),
         ("bad submodule state", {"submodules": [{"path": "a", "state": "x", "gitlink": "c" * 40, "fingerprint": h}]}),
         ("bad gitlink", {"submodules": [{"path": "a", "state": "initialized", "gitlink": "zz", "fingerprint": h}]}),
