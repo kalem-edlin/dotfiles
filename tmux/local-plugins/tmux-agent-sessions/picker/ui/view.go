@@ -79,6 +79,12 @@ func (m model) listRow(row state.Row, pos []int, repoHit bool) listRow {
 	case *state.Worktree:
 		r = newWorktreeRow(x, pos, repoHit, m.badges[x.Repo], fullW)
 		r.markers = rowMarkers(x, m.heavy[x.Root])
+	case *state.RemoteThread:
+		w := badgeW
+		if m.fullRepo {
+			w = fullW
+		}
+		r = newThreadRow(x, pos, w, m.snap.Now)
 	}
 	return r
 }
@@ -139,6 +145,9 @@ func (m model) renderInput() string {
 // list row has it) nor the ports are shown. A missing directory says so
 // instead.
 func (m model) renderPreview() string {
+	if th := m.thread(); th != nil {
+		return m.renderThreadPreview(th)
+	}
 	t := m.worktree()
 	if t == nil {
 		return strings.Repeat(" ", m.w)
@@ -165,6 +174,44 @@ func (m model) renderPreview() string {
 		}
 	}
 	return padRight("  "+strings.Join(items, " "), m.w)
+}
+
+// renderThreadPreview is the preview line of a remote thread row: its
+// root, the host that controls it, what the mirror holds (source and
+// conversation generations), the feed's age, and the one key it has. The
+// facts come from the feed file as read at open; nothing here is fetched.
+func (m model) renderThreadPreview(t *state.RemoteThread) string {
+	root := "no root"
+	if t.Root != "" {
+		root = "~/" + t.Root
+	}
+	if t.Worktree == nil && t.Root != "" {
+		root += " (not on this machine)"
+	}
+	items := []string{paint(root, commandFg, "", false)}
+	items = append(items,
+		previewCell(paint("on "+oneLine(t.Controller), previewValueFg, previewBg, true)),
+		previewGen("source", t.SourceReady),
+		previewGen("chat", t.ConversationReady))
+	if t.StatusOnly {
+		items = append(items, previewCell(paint("status only", previewDimFg, previewBg, false)))
+	}
+	if t.Stale {
+		items = append(items, previewCell(paint("feed stale "+fmtAge(m.snap.Now, m.snap.Now-t.FeedAge), staleFg, previewBg, false)))
+	} else {
+		items = append(items, previewCell(paint("feed "+fmtAge(m.snap.Now, m.snap.Now-t.FeedAge), previewDimFg, previewBg, false)))
+	}
+	items = append(items, paint("ctrl-v view", previewDimFg, "", false))
+	return padRight("  "+strings.Join(items, " "), m.w)
+}
+
+// previewGen is a `label yes` or `label no` cell: whether a complete
+// generation exists.
+func previewGen(label string, ready bool) string {
+	if ready {
+		return previewCell(paint(label, previewLabelFg, previewBg, false) + paint(" ✓", cGreen, previewBg, true))
+	}
+	return previewCell(paint(label+" –", previewDimFg, previewBg, false))
 }
 
 // previewCell pads painted text with one background column on each side.

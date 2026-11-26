@@ -38,6 +38,7 @@ func Run(a state.Actions) error {
 //
 //	wt   REPO BRANCH-OR-COMMIT DIR SESSION-OR-- MARKERS-OR--
 //	sess NAME
+//	thread ID PROVIDER ROOT CONTROLLER STATUS-OR-- WORKTREE-OR-- stale-OR--
 //	tabs All REPO...
 //
 // A worktree without a session is dim in the picker; its SESSION is "-".
@@ -51,6 +52,18 @@ func List(a state.Actions, w io.Writer) error {
 		switch x := r.(type) {
 		case *state.Session:
 			fmt.Fprintf(w, "sess\t%s\n", x.Name)
+		case *state.RemoteThread:
+			wt, status, stale := "-", string(x.Status), "-"
+			if x.Worktree != nil {
+				wt = x.Worktree.Name
+			}
+			if status == "" {
+				status = "-"
+			}
+			if x.Stale {
+				stale = staleWord
+			}
+			fmt.Fprintf(w, "thread\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", x.ID, x.Provider, x.Root, x.Controller, status, wt, stale)
 		case *state.Worktree:
 			sess := "-"
 			if x.Session != nil {

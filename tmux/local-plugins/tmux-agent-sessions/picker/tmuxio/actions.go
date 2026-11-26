@@ -271,6 +271,38 @@ func checkSessionName(name string) error {
 	return nil
 }
 
+// ViewThread shows a remote thread's latest user-visible text: `rw threads
+// show ID | less -R` in a tmux popup (D14, D17). The picker is itself a
+// popup and tmux draws one overlay per client, so a display-popup from here
+// would do nothing; the popup is opened by a detached run-shell job that
+// waits for the picker's process to exit first (the model quits right after
+// this returns). The command is read-only: no take, no attach, no session.
+// A thread id outside the feed's id shape is refused, since it is placed in
+// a shell command.
+func (a *actions) ViewThread(id string) error {
+	if !threadIDRE.MatchString(id) {
+		return fmt.Errorf("not a thread id: %q", id)
+	}
+	rw := rwBinary()
+	if rw == "" {
+		return errors.New("rw is not installed; nothing to show")
+	}
+	popup := shQuote(tmuxPath) + " display-popup"
+	if a.client != "" {
+		popup += " -c " + shQuote(a.client)
+	}
+	popup += " -E -w 90% -h 85% " + shQuote(shQuote(rw)+" threads show "+shQuote(id)+" | less -R")
+	script := fmt.Sprintf("n=0; while kill -0 %d 2>/dev/null && [ \"$n\" -lt 100 ]; do sleep 0.05; n=$((n+1)); done; sleep 0.1; %s || true",
+		os.Getpid(), popup)
+	_, err := runTmux("run-shell", "-b", script)
+	return err
+}
+
+// shQuote single-quotes s for a POSIX shell.
+func shQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 // runTmux runs one tmux call with argv (no shell) and returns its stdout.
 // A failure reads "tmux SUBCOMMAND: first line of stderr".
 func runTmux(args ...string) (string, error) {

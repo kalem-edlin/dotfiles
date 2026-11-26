@@ -290,10 +290,13 @@ func renderGrid(cards []card, sel, top, w, h int, now int64) []string {
 
 // listRow is what a list row shows, for a session or a worktree.
 type listRow struct {
-	name     string
-	dim      bool  // a detached worktree's commit id
-	pos      []int // matched rune indexes, ascending
-	chips    []agg // Working, Awaiting, Done with a non-zero count (D55)
+	name  string
+	dim   bool  // a detached worktree's commit id
+	pos   []int // matched rune indexes, ascending
+	chips []agg // Working, Awaiting, Done with a non-zero count (D55)
+	// rawChips are painted chips after chips: a remote thread row's one
+	// status chip, a word and an age without a count (D14).
+	rawChips []string
 	agents   int   // all agents in the row's member panes
 	agentsAt int64 // newest state change among them
 	mem      string
@@ -391,6 +394,50 @@ func newWorktreeRow(t *state.Worktree, pos []int, repoHit bool, b repoBadge, ful
 	return r
 }
 
+// staleWord marks every remote thread row while the feed's last
+// confirmation is older than two heartbeats (D14): what the row says may be
+// out of date.
+const staleWord = "stale"
+
+// threadMarkers lists a remote thread row's markers: `remote` (the agent
+// runs on another host), pinned, a pending record, an error code, and last
+// `stale` in grey.
+func threadMarkers(t *state.RemoteThread) []marker {
+	out := []marker{{remoteWord, remoteFg}}
+	if t.Pinned || t.RootPinned {
+		out = append(out, marker{"pinned", heavyFg})
+	}
+	if t.Pending != "" {
+		out = append(out, marker{t.Pending, remoteFg})
+	}
+	if t.ErrorCode != "" {
+		out = append(out, marker{oneLine(t.ErrorCode), errorFg})
+	}
+	if t.Stale {
+		out = append(out, marker{staleWord, staleFg})
+	}
+	return out
+}
+
+// newThreadRow is a remote thread's list row: its label (provider, id,
+// root), the status chip from the feed with its age, and no agents or
+// memory sections. badgeW is the repo badge column's width (0 without
+// worktrees): under a worktree the column holds a dim arrow, a bare row
+// leaves it blank.
+func newThreadRow(t *state.RemoteThread, pos []int, badgeW int, now int64) listRow {
+	r := listRow{name: oneLine(t.Label()), pos: pos, statusOnly: true, markers: threadMarkers(t)}
+	if badgeW > 0 {
+		r.repo, r.repoFg = padRight("", badgeW), dimFg
+		if t.Worktree != nil {
+			r.repo = padRight("↳", badgeW)
+		}
+	}
+	if label := rowChipLabel[t.Status]; label != "" {
+		r.rawChips = []string{stateChip(label, fmtAge(now, t.StateAt), t.Status, true)}
+	}
+	return r
+}
+
 // highlightName styles name, marking matched runes. name may already be
 // truncated: its "…" tail is never a match.
 func highlightName(name string, pos []int, fg, bg string, bold bool) string {
@@ -446,10 +493,11 @@ func renderRow(r listRow, memW, w int, selected bool, now int64) string {
 	gutter := paint(mark, gutterMark, gutterBg, false)
 	sep := paint(" │ ", sepFg, bg, false)
 
-	chips := make([]string, len(r.chips))
+	chips := make([]string, len(r.chips), len(r.chips)+len(r.rawChips))
 	for i, a := range r.chips {
 		chips[i] = aggChip(a, now, true)
 	}
+	chips = append(chips, r.rawChips...)
 	chipsW := func(n int) int {
 		total := max(0, n-1)
 		for _, c := range chips[:n] {

@@ -545,4 +545,94 @@ pick %4 switch:local
 eq "B7 the given pane is the one switched" "$(cat "$RW_LOG")" "switch --pane %4 --to local --dir $app/src|TMUX_PANE="
 check "B7 no display-message without a target" bash -c "! grep '^display-message' '$FAKE_TMUX_LOG' | grep -qvE -- ' -[[:alpha:]]*t '"
 
+# --- Thread mirroring: the first-generation cap (D10, P2-P11) ----------------------
+# The focused pane's root has a thread whose row in feed.json carries the
+# first_generation_over_cap error: one refusal row (size, cap, the largest
+# contributors) and one confirmation row whose only action is
+# `rw threads mirror-now <id> --allow-size`. The feed is one jq read: no ssh,
+# no rw. No feed (thread mirroring off) or another root: no rows.
+one_worker
+FEED_DIR="$XDG_STATE_HOME/thread-mirror-v2"
+FEED="$FEED_DIR/feed.json"
+mkdir -p "$FEED_DIR"
+app_rel="$(rw_root_rel "$app")"
+CAPID="cap00000-1111-4111-8111-111111111111"
+contrib='[{"path":"node_modules","bytes":2000000000},{"path":"apps/web","bytes":1000000000},{"path":"assets/video","bytes":400000000},
+  {"path":"c4","bytes":300000000},{"path":"c5","bytes":200000000},{"path":"c6","bytes":100000000},{"path":"c7","bytes":90000000},
+  {"path":"c8","bytes":80000000},{"path":"c9","bytes":70000000},{"path":"c10x\u001b[31mred","bytes":60000000}]'
+write_feed() { # root error-json [thread id]
+  jq -n --arg root "$1" --argjson err "$2" --arg id "${3:-$CAPID}" '
+    {schema: "thread-mirror-v2/feed", version: 1, revision: 3, received_at: "2026-11-25T12:00:00.000Z",
+     confirmed_at: "2026-11-25T12:00:00.000Z", authority: "fakeworker", heartbeat_seconds: 60,
+     threads: [{thread_id: "11111111-2222-4222-8222-333333333333", provider: "claude", root: $root, controller: "laptop", error: null},
+               {thread_id: $id, provider: "claude", root: $root, controller: "laptop", error: $err}]}' >"$FEED"
+}
+caperr() { jq -nc --argjson c "$contrib" '{code: "first_generation_over_cap", message: "m", at: "x", details: {bytes: 3758096384, cap: 1073741824, contributors: $c}}'; }
+capkeys() { bash "$PICKER" rows "$1" | cut -f1 | paste -sd, -; }
+
+rm -f "$FEED"
+eq "cap: no feed file (thread mirroring off): the usual rows only" "$(capkeys %1)" "switch:fakeworker,handoff:fakeworker"
+printf '{"schema":"thread-mirror-v2/feed","version":1,"threads":[' >"$FEED"
+eq "cap: a partially replaced feed: no rows, no failure" "$(capkeys %1)" "switch:fakeworker,handoff:fakeworker"
+write_feed "$app_rel" "$(caperr)"
+sed -i.bak 's|thread-mirror-v2/feed|thread-mirror-v2/other|' "$FEED" && rm -f "$FEED.bak"
+eq "cap: a foreign schema: no rows" "$(capkeys %1)" "switch:fakeworker,handoff:fakeworker"
+write_feed "$app_rel" "$(caperr)"
+sed -i.bak 's|"version": 1|"version": 2|' "$FEED" && rm -f "$FEED.bak"
+eq "cap: another feed version: no rows" "$(capkeys %1)" "switch:fakeworker,handoff:fakeworker"
+
+write_feed "$app_rel" "$(caperr)"
+: >"$FAKE_SSH_LOG"
+eq "cap: a thread over the cap on the pane's root adds the two rows, last" "$(capkeys %1)" "switch:fakeworker,handoff:fakeworker,capinfo:$CAPID,capallow:$CAPID"
+eq "cap: reading the feed used no ssh" "$(grep -c . "$FAKE_SSH_LOG")" "0"
+eq "cap: the refusal row names the size and the cap" "$(label %1 capinfo:$CAPID)" "first mirror refused: 3.5 GiB, over the 1.0 GiB cap"
+eq "cap: ... and the three largest contributors, in feed order" "$(note %1 capinfo:$CAPID)" "largest: node_modules 1.9 GiB, apps/web 954 MiB, assets/video 381 MiB"
+eq "cap: the refusal row has no status marker" "$(status %1 capinfo:$CAPID)" "none"
+eq "cap: the confirmation row says its one command" "$(note %1 capallow:$CAPID)" "rw threads mirror-now $CAPID --allow-size"
+eq "cap: ... and has no status marker" "$(status %1 capallow:$CAPID)" "none"
+eq "cap: a pane at the root sees them too" "$(capkeys %7)" "switch:fakeworker,handoff:fakeworker,capinfo:$CAPID,capallow:$CAPID"
+eq "cap: another root has none" "$(capkeys %2)" "switch:fakeworker,handback"
+write_feed "$app_rel" '{"code":"something_else","message":"m"}'
+eq "cap: another error code: none" "$(capkeys %1)" "switch:fakeworker,handoff:fakeworker"
+write_feed "Developer/elsewhere" "$(caperr)"
+eq "cap: a thread on another root: none" "$(capkeys %1)" "switch:fakeworker,handoff:fakeworker"
+write_feed "$app_rel" "$(caperr)" 'x;rm -rf y'
+eq "cap: a thread id that is not a plain id: none" "$(capkeys %1)" "switch:fakeworker,handoff:fakeworker"
+write_feed "$app_rel" "$(caperr)"
+
+desc_cap="$(desc %1 capallow:$CAPID)"
+check "cap: the confirmation row says it only records the confirmation" grep -q 'records the size confirmation only; no hand-off, no ownership change' <<<"$desc_cap"
+check "cap: the refusal row's description names what it does" grep -q 'nothing was mirrored' <<<"$(desc %1 capinfo:$CAPID)"
+strip <<<"$(bash "$PICKER" rows %1 | bash "$PICKER" render)" >"$SANDBOX/cap.rendered"
+check "cap: rendered rows carry the refusal and the confirmation" grep -q "^capinfo:$CAPID	  first mirror refused: 3.5 GiB, over the 1.0 GiB cap  largest: node_modules" "$SANDBOX/cap.rendered"
+
+# Choosing the confirmation runs exactly `rw threads mirror-now <id>
+# --allow-size`: no handoff, no handback, no switch; TMUX_PANE unset.
+pick %1 "capallow:$CAPID"
+eq "cap: confirming runs only rw threads mirror-now --allow-size" "$(cat "$RW_LOG")" "threads mirror-now $CAPID --allow-size|TMUX_PANE="
+eq "cap: one menu only" "$(menus)" "1"
+# Choosing the refusal runs nothing and lists every contributor.
+pick %1 "capinfo:$CAPID"
+eq "cap: the refusal row runs nothing" "$(cat "$RW_LOG")" ""
+check "cap: it lists the tenth contributor too" grep -q 'c10x' "$SANDBOX/pick.out"
+check "cap: a control character in a path never reaches the terminal" bash -c "! grep -q \$'\\033\\[31mred' '$SANDBOX/pick.out'"
+check "cap: it says how the usual fix goes" grep -q 'mirror-ignore line' "$SANDBOX/pick.out"
+# A stale key (the feed changed under the menu) acts on nothing.
+pick %1 "capallow:other-id"
+eq "cap: a key for another thread runs nothing" "$(cat "$RW_LOG")" ""
+# A failure is a dismissible dialog.
+export FAKE_RW_EXIT=1 FAKE_RW_OUT="rw: unknown thread $CAPID"
+pick %1 "capallow:$CAPID"
+check "cap: a failed confirmation is shown as a dialog" grep -q "rw threads mirror-now failed" "$SANDBOX/pick.out"
+check "cap: ... with rw's line" grep -q "cause:  unknown thread $CAPID" "$SANDBOX/pick.out"
+unset FAKE_RW_EXIT FAKE_RW_OUT
+# Whatever row is chosen on a pane with cap rows, rw is never asked to move a root.
+: >"$RW_LOG"
+for k in $(bash "$PICKER" rows %1 | cut -f1); do
+  case "$k" in capinfo:* | capallow:*) FAKE_FZF_KEY="$k" bash "$PICKER" pick %1 </dev/null >/dev/null 2>&1 ;; esac
+done
+check "cap: the cap rows never run handoff, handback or switch" bash -c "! grep -E '^(bg handoff|bg handback|switch|handoff|handback)' '$RW_LOG'"
+eq "cap: probe-rows leaves the cap rows as they are" "$(bash "$PICKER" rows %1 >"$SANDBOX/caprows" && bash "$PICKER" probe-rows "$SANDBOX/caprows" --raw | awk -F '\t' '$1 ~ /^cap/ { print $1 "=" $2 }' | paste -sd, -)" "capinfo:$CAPID=none,capallow:$CAPID=none"
+rm -f "$FEED"
+
 finish

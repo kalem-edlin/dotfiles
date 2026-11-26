@@ -200,7 +200,7 @@ func (m *model) indexRepos() {
 // setRows builds the one list (V5): every worktree, with or without a
 // session, and every session named after no worktree (V3).
 func (m *model) setRows() {
-	m.rows = state.ListRows(m.snap.Worktrees, m.snap.Sessions)
+	m.rows = state.WithThreads(state.ListRows(m.snap.Worktrees, m.snap.Sessions), m.snap.Threads)
 }
 
 // hasRepos reports whether any worktree was discovered; without one the
@@ -215,12 +215,34 @@ func (m *model) resetList() {
 	n := len(m.matches)
 	// With a query the cursor stays on the bottom match, as after typing.
 	// A list without the current row at the bottom starts there too.
-	if n > 1 && m.query.Value() == "" && m.rows[m.matches[n-1]].IsCurrent() {
-		m.cur = n - 2
+	if n > 1 && m.query.Value() == "" {
+		m.cur = m.openCursor()
 	}
 	m.top = max(0, n-m.listHeight())
 	m.listFollow()
 	m.resetCards()
+}
+
+// openCursor is where the list opens with no query (D13): the previous
+// row, so the current one (listed last) is one below. Remote-thread rows
+// sit under their worktree and never hold the cursor at open: it goes to
+// the last row that is not one, and to the row before the current group
+// when that is the current row. With no thread rows this is the last row,
+// or the one before it when the last is the current row.
+func (m model) openCursor() int {
+	n := len(m.matches)
+	isThread := func(i int) bool { _, ok := m.rows[m.matches[i]].(*state.RemoteThread); return ok }
+	c := n - 1
+	for c > 0 && isThread(c) {
+		c--
+	}
+	if c > 0 && m.rows[m.matches[c]].IsCurrent() {
+		c--
+		for c > 0 && isThread(c) {
+			c--
+		}
+	}
+	return c
 }
 
 // newInput is a textinput whose keymap leaves the picker's control keys
@@ -337,6 +359,13 @@ func (m model) worktree() *state.Worktree {
 	return t
 }
 
+// thread is the remote thread under the cursor, nil when the row is not
+// one.
+func (m model) thread() *state.RemoteThread {
+	t, _ := m.row().(*state.RemoteThread)
+	return t
+}
+
 func (m model) card() (card, bool) {
 	if m.sel < 0 || m.sel >= len(m.cards) {
 		return card{}, false
@@ -388,6 +417,8 @@ func rowLabel(r state.Row) string {
 			return r.Head
 		}
 		return r.Branch
+	case *state.RemoteThread:
+		return r.Label()
 	}
 	return ""
 }
@@ -398,8 +429,15 @@ func (m model) inFilter(r state.Row) bool {
 	if m.repo == "" {
 		return true
 	}
-	t, ok := r.(*state.Worktree)
-	return ok && t.Repo == m.repo
+	switch r := r.(type) {
+	case *state.Worktree:
+		return r.Repo == m.repo
+	case *state.RemoteThread:
+		// Under a worktree it follows that worktree's repo; a bare row
+		// shows under All only.
+		return r.Worktree != nil && r.Worktree.Repo == m.repo
+	}
+	return false
 }
 
 // repoRecency lists the snapshot's repos by last access, newest first. A
@@ -494,7 +532,7 @@ func (m *model) resetCards() {
 // rule under it for a worktree row (V7, D107), none for a plain session
 // row.
 func (m model) previewH() int {
-	if m.worktree() != nil {
+	if m.worktree() != nil || m.thread() != nil {
 		return 2
 	}
 	return 0
@@ -777,6 +815,12 @@ func (m model) editQuery(msg tea.Msg) (tea.Model, tea.Cmd) {
 // The worktree lifecycle keys (C-a c/C/x/D) are in letterAction; the tmuxio
 // actions rescan the worktrees after each wt call that changes them.
 func (m *model) enter() tea.Cmd {
+	// A remote thread row has no pane, session or worktree to enter, and
+	// nothing may fall through to the query's new session. Attach and take
+	// are P3 (D15, D17); P2 offers a view (ctrl-v) only.
+	if m.thread() != nil {
+		return nil
+	}
 	if c, ok := m.card(); ok {
 		var p *state.Pane
 		if c.split { // a window card keeps the window's active pane (Q27)
@@ -816,6 +860,18 @@ func (m *model) enter() tea.Cmd {
 func (m *model) letterAction(l rune) (cmd tea.Cmd, bound bool) {
 	s, t := m.session(), m.worktree()
 	c, hasCard := m.card()
+	if th := m.thread(); th != nil {
+		// On a remote thread row only moving and the view act. Every other
+		// letter, T (take, P3) included, does nothing: no session, window
+		// or worktree action may reach a row that has none.
+		switch l {
+		case 'n', 'p', 'h', 'j', 'k', 'l', 't':
+		case 'v':
+			return m.viewThread(th), true
+		default:
+			return nil, true
+		}
+	}
 	switch l {
 	case 'n':
 		m.moveSession(1)
@@ -882,6 +938,14 @@ func (m *model) letterAction(l rune) (cmd tea.Cmd, bound bool) {
 		return nil, false
 	}
 	return nil, true
+}
+
+// viewThread shows the thread's latest text in a popup (D14) and closes
+// the picker, since a popup cannot open over the picker's own. A failure
+// stays in the input line.
+func (m model) viewThread(t *state.RemoteThread) tea.Cmd {
+	a, id := m.act, t.ID
+	return func() tea.Msg { return exitMsg{a.ViewThread(id)} }
 }
 
 func (m *model) startPrompt(k promptKind, value string) {
