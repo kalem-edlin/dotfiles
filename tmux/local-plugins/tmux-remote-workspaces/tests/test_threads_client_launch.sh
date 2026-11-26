@@ -27,6 +27,8 @@ cleanup() {
   local p
   p="$(cat "$L_STATE/client/pid" 2>/dev/null)"
   [ -z "$p" ] || kill "$p" 2>/dev/null
+  p="$(cat "$L_STATE/mirror-loop/pid" 2>/dev/null)"
+  [ -z "$p" ] || kill "$p" 2>/dev/null
   kill "$SERVER_PID" 2>/dev/null
 }
 trap 'cleanup; rm -rf "$SANDBOX" 2>/dev/null || { sleep 1; rm -rf "$SANDBOX"; }' EXIT
@@ -48,6 +50,10 @@ stop_client() {
   p="$(cat "$L_STATE/client/pid" 2>/dev/null)"
   [ -z "$p" ] || kill "$p" 2>/dev/null
   wait_for 5 clients_is 0
+  # the mirror loop (W6) the launcher also starts would otherwise keep making
+  # ssh calls into the sections that count them
+  p="$(cat "$L_STATE/mirror-loop/pid" 2>/dev/null)"
+  [ -z "$p" ] || kill "$p" 2>/dev/null
 }
 
 # --- off and control: nothing at all -----------------------------------------------

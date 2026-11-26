@@ -99,6 +99,7 @@ import mirror_source  # noqa: E402
 import mirror_store  # noqa: E402
 import mirror_transport  # noqa: E402
 import mirror_conv  # noqa: E402
+import mirror_loop  # noqa: E402
 
 
 class _Self:
@@ -130,6 +131,12 @@ def _bind_siblings():
     mirror_source.mt = mirror_transport
     mirror_source.mr = mirror_rules
     mirror_source.register()
+    mirror_loop.rt = me
+    mirror_loop.ms = mirror_store
+    mirror_loop.mt = mirror_transport
+    mirror_loop.mc = mirror_conv
+    mirror_loop.msrc = mirror_source
+    mirror_loop.mr = mirror_rules
 
 
 def jdump(obj):
@@ -2379,6 +2386,12 @@ commands:
       Current generation summary, size confirmation and held objects.
   record-source-error <id>                (internal, authority)
       Set the thread's error from JSON (or null) on stdin.
+  mirror-loop [--tmux-server-pid <pid>] [--once]   (internal)
+      The per-host mirror scheduler: conversation and source generations,
+      pulls on non-authority hosts, archive seed, retention.
+  prune-mirrors [--now <epoch>] [--json]  (internal)
+      Retention: remove non-current mirror generations and unreferenced
+      objects of threads and roots outside retention.
 
 exit codes: 0 ok, 1 failure, 6 authority unreachable, 7 mode off or not
   built, 10 one-shot cursor expired, 44 unknown thread, 64 usage.
@@ -2521,6 +2534,10 @@ def main(argv):
         return mirror_transport.cmd_mark_complete(env, args)
     if cmd == "reconcile-mirrors":
         return cmd_reconcile_mirrors(env, args)
+    if cmd == "mirror-loop":
+        return mirror_loop.cmd_mirror_loop(env, args)
+    if cmd == "prune-mirrors":
+        return mirror_loop.cmd_prune_mirrors(env, args)
     if cmd == "mirror-rules":
         return mirror_rules.cmd_mirror_rules(env, args)
     if cmd == "eligibility":

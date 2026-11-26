@@ -30,6 +30,7 @@ P2_COMMANDS=(
   "archive-import --host laptop"
   "conversation-meta 00000000-0000-4000-8000-000000000000"
   "prune-mirrors"
+  "prune-mirrors --json"
   "watch --control --host laptop"
   "heartbeat"
   "receive-generation --kind root"
@@ -39,17 +40,75 @@ P2_COMMANDS=(
 )
 
 # p2_install_fakes -- a fake `watchman` on $SANDBOX/bin that appends its argv
-# (one line per call) to $FAKE_WATCHMAN_LOG and prints `{}`. Idempotent.
+# (one line per call) to $FAKE_WATCHMAN_LOG and prints `{}`; the mirror loop is
+# pointed at it (RW_THREADS_WATCHMAN_BIN), never at a real watchman. The
+# persistent form (`--persistent ... -j`, what the mirror loop starts) reads one
+# subscribe command from stdin, logs it ("subscribe <json>"), acknowledges it,
+# sends the baseline fresh-instance notification and then forwards every event
+# file $FAKE_WATCHMAN_EVENTS/*.evt whose first line is its subscribed root
+# (second line: the notification as JSON) until its stdin closes. It prints
+# its documents pretty-printed (several lines each) on purpose.
+# `watch-project <root>` answers {"watch": <root>}. Idempotent.
 p2_install_fakes() {
   export FAKE_WATCHMAN_LOG="$SANDBOX/watchman.log"
+  export FAKE_WATCHMAN_EVENTS="$SANDBOX/watchman-events"
+  mkdir -p "$FAKE_WATCHMAN_EVENTS"
   : >"$FAKE_WATCHMAN_LOG"
   cat >"$SANDBOX/bin/watchman" <<'WM'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >>"${FAKE_WATCHMAN_LOG:-/dev/null}"
-echo '{}'
-exit 0
+#!/usr/bin/python3
+import glob, json, os, select, sys
+args = sys.argv[1:]
+log = os.environ.get("FAKE_WATCHMAN_LOG", "/dev/null")
+with open(log, "a") as f:
+    f.write(" ".join(args) + "\n")
+if "watch-project" in args:
+    print(json.dumps({"version": "fake", "watch": args[-1]}))
+    sys.exit(0)
+if "--persistent" in args:
+    line = sys.stdin.readline()
+    with open(log, "a") as f:
+        f.write("subscribe " + line)
+    cmd = json.loads(line)
+    root, name = cmd[1], cmd[2]
+
+    def out(o):
+        sys.stdout.write(json.dumps(o, indent=1) + "\n")  # pretty-printed, as the CLI does by default
+        sys.stdout.flush()
+
+    out({"version": "fake", "subscribe": name})
+    out({"subscription": name, "root": root, "is_fresh_instance": True, "files": []})
+    evdir = os.environ.get("FAKE_WATCHMAN_EVENTS", "")
+    while True:
+        r, _w, _x = select.select([sys.stdin], [], [], 0.05)
+        if r and sys.stdin.readline() == "":
+            break
+        for f in sorted(glob.glob(evdir + "/*.evt")):
+            try:
+                with open(f) as fh:
+                    first, rest = fh.read().split("\n", 1)
+            except (OSError, ValueError):
+                continue
+            if first == root:
+                os.unlink(f)
+                out(json.loads(rest))
+    sys.exit(0)
+print("{}")
 WM
   chmod +x "$SANDBOX/bin/watchman"
+  export RW_THREADS_WATCHMAN_BIN="$SANDBOX/bin/watchman"
+}
+
+# p2_watchman_event <root-abs> <file>... -- make the fake watchman for that
+# root send one settled (non-fresh) subscription notification naming the files.
+p2_watchman_event() {
+  local root="$1" tmp
+  shift
+  tmp="$FAKE_WATCHMAN_EVENTS/.tmp-$$-$RANDOM"
+  {
+    printf '%s\n' "$root"
+    jq -nc --arg root "$root" '{subscription: "rw-mirror", root: $root, is_fresh_instance: false, files: $ARGS.positional}' --args "$@"
+  } >"$tmp"
+  mv "$tmp" "$FAKE_WATCHMAN_EVENTS/$$-$RANDOM.evt"
 }
 
 # p2_fake_clock <epoch-seconds> -- time for rwthreads.py's now_ts().
