@@ -12,7 +12,10 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 rw_test_sandbox
 # shellcheck source=threads_lib.sh
 source "$RW_TEST_DIR/threads_lib.sh"
+# shellcheck source=threads_p2_lib.sh
+source "$RW_TEST_DIR/threads_p2_lib.sh"
 threads_install_wrapper
+p2_install_fakes
 
 check "py_compile: rwthreads.py" /usr/bin/python3 -c \
   'import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")' "$THREADS_PY"
@@ -35,6 +38,30 @@ off_case() { # <label> <config-body or ->
   done
   eq "off ($label): no v2 state anywhere in the sandbox" "$(v2_dirs)" "0"
   eq "off ($label): no ssh was started" "$(wc -l <"$FAKE_SSH_LOG" | tr -d ' ')" "0"
+  p2_gate_case "off ($label)" "thread mirroring is off (thread_mirroring.mode)"
+}
+
+# p2_gate_case <label> <message> -- every P2 command exits 7 with the gate
+# message and creates nothing, starts no process, calls neither ssh nor
+# watchman (the config is already set by the caller).
+p2_gate_case() {
+  local label="$1" msg="$2" sub out rc procs_before
+  : >"$FAKE_SSH_LOG"
+  : >"$FAKE_WATCHMAN_LOG"
+  procs_before="$(p2_procs_matching rwthreads)"
+  rm -rf "$SANDBOX/explicit-state"
+  for sub in "${P2_COMMANDS[@]}"; do
+    # shellcheck disable=SC2086 # word splitting of the subcommand is intended
+    out="$(THREAD_MIRROR_STATE_DIR="$SANDBOX/explicit-state" "$RW" threads $sub 2>&1 </dev/null)"
+    rc=$?
+    eq "$label: P2 rw threads $sub exits 7" "$rc" "7"
+    eq "$label: P2 rw threads $sub message" "$out" "rw threads: $msg"
+  done
+  eq "$label: P2 commands created no thread-mirror-v2 path" "$(v2_dirs)" "0"
+  check "$label: P2 commands did not create THREAD_MIRROR_STATE_DIR" test ! -e "$SANDBOX/explicit-state"
+  eq "$label: P2 commands made no ssh call" "$(wc -l <"$FAKE_SSH_LOG" | tr -d ' ')" "0"
+  eq "$label: P2 commands made no watchman call" "$(wc -l <"$FAKE_WATCHMAN_LOG" | tr -d ' ')" "0"
+  eq "$label: P2 commands left no process behind" "$(p2_procs_matching rwthreads)" "$procs_before"
 }
 off_case "no block" -
 off_case "mode off" '"mode": "off", "authority": "fakeworker"'
@@ -62,6 +89,7 @@ rc=$?
 eq "control: exit 7" "$rc" "7"
 eq "control: message" "$out" "rw threads: control mode is not built yet (P3)"
 eq "control: nothing created" "$(v2_dirs)" "0"
+p2_gate_case "control" "control mode is not built yet (P3)"
 
 # Existing rw commands are unchanged: usage still lists them and the
 # dispatcher still rejects an unknown command (and now lists threads).
@@ -75,7 +103,7 @@ eq "rw unknown command still exits 64" "$?" "64"
 "$RW" >/dev/null 2>&1
 eq "rw with no command still exits 64" "$?" "64"
 check "rw config.json default: mode off, authority mini" bash -c \
-  'jq -e ".thread_mirroring == {mode:\"off\",authority:\"mini\",recent_days:30,on_status:null,on_status_timeout_seconds:5}" "$1" >/dev/null' _ "$RW_PLUGIN/config.json"
+  'jq -e ".thread_mirroring == {mode:\"off\",authority:\"mini\",recent_days:30,on_status:null,on_status_timeout_seconds:5,first_generation_cap_bytes:1073741824,never_mirror:[\"Developer/tools\",\"Developer/ghidra_proj\"],client_heartbeat_seconds:60,absent_after_seconds:120}" "$1" >/dev/null' _ "$RW_PLUGIN/config.json"
 
 # --- shadow: host identity (I3) -------------------------------------------------
 threads_shadow
@@ -92,15 +120,35 @@ eq "rw threads with an unknown subcommand exits 64" "$?" "64"
 laptop_rw whoami --bogus >/dev/null 2>&1
 eq "whoami rejects unknown flag with 64" "$?" "64"
 
-# Without RW_THREADS_HOST the alias is derived once and persisted.
-derived="$(hostname -s | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9-]/-/g')"
-got="$(env -u RW_THREADS_HOST "$RW" threads whoami --json | jq -r .host)"
-eq "derived alias from hostname -s" "$got" "$derived"
-eq "host-alias persisted" "$(cat "$L_STATE/host-alias")" "$derived"
-eq "host-alias is 0600" "$(mode_of "$L_STATE/host-alias")" "600"
+# Host identity, amended I3: RW_THREADS_HOST, else a worker/authority
+# hostname (persisted), else a host-alias naming a worker, else `laptop`.
+whoami_host() { env -u RW_THREADS_HOST RW_THREADS_FAKE_HOSTNAME="$1" "$RW" threads whoami --json | jq -r .host; }
+eq "unknown hostname is laptop" "$(whoami_host some-random-host.local)" "laptop"
+check "unknown hostname creates no host-alias file" test ! -e "$L_STATE/host-alias"
+eq "the real hostname (unknown to the config) is laptop" "$(env -u RW_THREADS_HOST -u RW_THREADS_FAKE_HOSTNAME "$RW" threads whoami --json | jq -r .host)" "laptop"
+check "the real hostname creates no host-alias file" test ! -e "$L_STATE/host-alias"
+mkdir -p "$L_STATE"
 echo pinned-name >"$L_STATE/host-alias"
-hostflip="$(env -u RW_THREADS_HOST "$RW" threads whoami --json | jq -r .host)"
-eq "persisted alias wins over the hostname" "$hostflip" "pinned-name"
+eq "a stale non-worker host-alias is ignored: laptop" "$(whoami_host some-random-host)" "laptop"
+eq "a stale non-worker host-alias file is untouched" "$(cat "$L_STATE/host-alias")" "pinned-name"
+echo fakeworker >"$L_STATE/host-alias"
+eq "host-alias naming a worker wins for an unknown hostname" "$(whoami_host mac)" "fakeworker"
+echo fakeworker >"$L_STATE/host-alias"
+eq "a worker hostname wins over host-alias (case and domain ignored)" "$(whoami_host FakeWorker.example.com)" "fakeworker"
+rm -rf "$L_STATE"
+eq "worker hostname resolves to its alias" "$(whoami_host fakeworker.tail1234.ts.net)" "fakeworker"
+eq "worker alias persisted to host-alias" "$(cat "$L_STATE/host-alias")" "fakeworker"
+eq "host-alias is 0600" "$(mode_of "$L_STATE/host-alias")" "600"
+eq "state dir is 0700" "$(mode_of "$L_STATE")" "700"
+echo stale >"$L_STATE/host-alias"
+eq "a worker hostname repairs a stale host-alias" "$(whoami_host fakeworker)" "fakeworker"
+eq "stale host-alias rewritten" "$(cat "$L_STATE/host-alias")" "fakeworker"
+rm -rf "$L_STATE"
+mkdir -p "$L_STATE"
+echo fakeworker >"$L_STATE/host-alias"
+eq "host-alias naming the authority gives the authority" "$(whoami_host mac)" "fakeworker"
+eq "RW_THREADS_HOST still wins over everything" "$(RW_THREADS_HOST=elsewhere RW_THREADS_FAKE_HOSTNAME=fakeworker "$RW" threads whoami --json | jq -r .host)" "elsewhere"
+eq "an invalid RW_THREADS_HOST falls through to the hostname rule" "$(RW_THREADS_HOST='bad host' RW_THREADS_FAKE_HOSTNAME=mac "$RW" threads whoami --json | jq -r .host)" "fakeworker"
 rm -rf "$L_STATE"
 
 # --- authority records (I4, I5, I8) ---------------------------------------------

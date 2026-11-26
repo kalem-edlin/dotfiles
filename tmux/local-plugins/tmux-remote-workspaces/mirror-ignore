@@ -1,0 +1,25 @@
+# Paths kept out of the source mirror. Patterns are relative to the root
+# (the worktree top or the plain folder) and apply only to files the git
+# channel does not carry: the gitignored set of a git root, the whole tree
+# of a plain root. Tracked and untracked files always travel.
+[*]
+node_modules
+.next
+dist
+build
+target
+Pods
+DerivedData
+.venv
+venv
+
+# content-engine needs no section: [*] covers node_modules, .next and Pods,
+# and LFS objects are never mirrored (K2). A repo section looks like
+# [github.com/kalem-edlin/content-engine] and matches every worktree.
+
+[~/Developer/decompilation]
+apps/*/snapshots
+**/ghidra-proj
+lib/FairPlayed/FairPlayed/out
+lib/FairPlayed/FairPlayed/build
+lib/FairPlayed/FairPlayed/payload

@@ -22,7 +22,14 @@ Sections:
   6. publisher spool: normalize and flush         (I6, I7, I8)
   7. ssh to the authority
   8. watch                                        (I9, I10)
-  9. command line
+   9. (free: P2 command implementations are added here by later units)
+ 10. P2 mirror records: paths, generation and index builders/validators
+ 11. command line
+
+P2 test seams (section 1): RW_THREADS_FAKE_CLOCK names a file holding the
+current epoch seconds (now_ts), RW_THREADS_FAULT names a fault point at which
+fault_point() SIGKILLs the process, RW_THREADS_FAKE_HOSTNAME replaces
+socket.gethostname() in the host identity rule (I3, amended).
 """
 
 from __future__ import annotations
@@ -69,6 +76,13 @@ _ANSI_RE = re.compile(
 )
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
+LAPTOP = "laptop"  # the laptop's host alias, always (I3 amended)
+
+DEFAULT_FIRST_GENERATION_CAP_BYTES = 1073741824
+DEFAULT_NEVER_MIRROR = ("Developer/tools", "Developer/ghidra_proj")
+DEFAULT_CLIENT_HEARTBEAT_SECONDS = 60
+DEFAULT_ABSENT_AFTER_SECONDS = 120
+
 PLUGIN_DIR = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 )
@@ -81,7 +95,25 @@ def jdump(obj):
 
 
 def now_ts():
+    """Current epoch seconds. Test seam: when RW_THREADS_FAKE_CLOCK names a
+    readable file holding a float, that value is the time."""
+    path = os.environ.get("RW_THREADS_FAKE_CLOCK")
+    if path:
+        try:
+            with open(path) as f:
+                return float(f.read().strip())
+        except (OSError, ValueError):
+            pass
     return time.time()
+
+
+def fault_point(name):
+    """Test seam: die abruptly (SIGKILL, nothing flushed) when
+    RW_THREADS_FAULT equals `name`. Later units call it at named points
+    (source.capture, source.transfer, source.validate, source.rename,
+    source.pointer, ...). A no-op otherwise."""
+    if os.environ.get("RW_THREADS_FAULT") == name:
+        os.kill(os.getpid(), signal.SIGKILL)
 
 
 def iso(ts):
@@ -118,6 +150,22 @@ def norm_uuid(value):
     except ValueError:
         return None
     return str(u) if str(u) == value.lower() else None
+
+
+def parse_never_mirror(value):
+    """thread_mirroring.never_mirror: a list of non-empty home-relative
+    paths (no leading `/`, no `..` part). Invalid entries are dropped; a
+    missing or non-list value gives the default list."""
+    if not isinstance(value, list):
+        return list(DEFAULT_NEVER_MIRROR)
+    out = []
+    for e in value:
+        if (
+            isinstance(e, str) and e and not e.startswith("/")
+            and ".." not in e.split("/") and "\x00" not in e and e not in out
+        ):
+            out.append(e)
+    return out
 
 
 def clean_text(text):
@@ -254,6 +302,23 @@ class Env:
                 self.hook_invalid = True
         to = self.tm.get("on_status_timeout_seconds")
         self.hook_timeout = to if isinstance(to, (int, float)) and not isinstance(to, bool) and to > 0 else 5
+        # P2 (D10, D12, D13, D14): invalid values fall back to the default.
+        cap = self.tm.get("first_generation_cap_bytes")
+        self.first_generation_cap_bytes = (
+            cap if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0
+            else DEFAULT_FIRST_GENERATION_CAP_BYTES
+        )
+        self.never_mirror = parse_never_mirror(self.tm.get("never_mirror", None))
+        hb = self.tm.get("client_heartbeat_seconds")
+        self.client_heartbeat_seconds = (
+            hb if isinstance(hb, (int, float)) and not isinstance(hb, bool) and hb > 0
+            else DEFAULT_CLIENT_HEARTBEAT_SECONDS
+        )
+        ab = self.tm.get("absent_after_seconds")
+        self.absent_after_seconds = (
+            ab if isinstance(ab, (int, float)) and not isinstance(ab, bool) and ab > 0
+            else DEFAULT_ABSENT_AFTER_SECONDS
+        )
         ssh = self.config.get("ssh")
         ct = ssh.get("connect_timeout_seconds") if isinstance(ssh, dict) else None
         self.connect_timeout = int(ct) if isinstance(ct, (int, float)) and not isinstance(ct, bool) and ct > 0 else 8
@@ -268,30 +333,46 @@ class Env:
         )
         self._host = None
 
-    # --- I3 host identity -------------------------------------------------
+    # --- I3 host identity (amended 2026-11-25) ----------------------------
     def host(self):
+        """(a) RW_THREADS_HOST; (b) the short hostname when it is the
+        authority or a configured worker alias (persisted to host-alias);
+        (c) an existing host-alias naming the authority or a worker (the
+        authority's escape hatch when its hostname differs from its alias);
+        (d) otherwise exactly `laptop`, and nothing is read-modified or
+        written."""
         if self._host:
             return self._host
         h = os.environ.get("RW_THREADS_HOST", "")
         if HOST_RE.match(h):
             self._host = h
             return h
+        known = [self.authority] + self.worker_aliases
         path = os.path.join(self.state, "host-alias")
+        fake = os.environ.get("RW_THREADS_FAKE_HOSTNAME")
+        short = (fake if fake is not None else socket.gethostname()).split(".")[0].lower()
+        if short in known:
+            self._persist_alias(path, short)
+            self._host = short
+            return short
         try:
             with open(path) as f:
                 h = f.read().strip()
         except OSError:
             h = ""
-        if not HOST_RE.match(h):
-            short = socket.gethostname().split(".")[0].lower()
-            if short in [self.authority] + self.worker_aliases:
-                h = short
-            else:
-                h = re.sub(r"[^a-z0-9-]", "-", short).strip("-") or "host"
-            ensure_dir(self.state)
-            write_atomic(path, (h + "\n").encode("ascii"))
-        self._host = h
-        return h
+        self._host = h if h in known else LAPTOP
+        return self._host
+
+    @staticmethod
+    def _persist_alias(path, alias):
+        try:
+            with open(path) as f:
+                if f.read().strip() == alias:
+                    return
+        except OSError:
+            pass
+        ensure_dir(os.path.dirname(path))
+        write_atomic(path, (alias + "\n").encode("ascii"))
 
     def is_authority(self):
         return self.host() == self.authority
@@ -299,6 +380,81 @@ class Env:
     # --- I2 paths ---------------------------------------------------------
     def p(self, *parts):
         return os.path.join(self.state, *parts)
+
+    # --- P2 paths (section 10). Pure path arithmetic: nothing is created
+    # here; the code that writes a path creates its directories. Ids are
+    # checked because they become file names (ValueError on a bad id).
+    def feed_path(self):
+        return self.p("feed.json")
+
+    def client_dir(self):
+        return self.p("client")
+
+    def mirror_loop_dir(self):
+        return self.p("mirror-loop")
+
+    def mirror_root_dir(self, root_id):
+        return self.p("mirrors", "roots", _safe_root_id(root_id))
+
+    def mirror_root_object_store(self, root_id):
+        return os.path.join(self.mirror_root_dir(root_id), "object-store")
+
+    def mirror_root_generations_dir(self, root_id):
+        return os.path.join(self.mirror_root_dir(root_id), "generations")
+
+    def mirror_root_generation_dir(self, root_id, gid):
+        return os.path.join(self.mirror_root_generations_dir(root_id), _safe_gid(gid))
+
+    def mirror_root_current_path(self, root_id):
+        return os.path.join(self.mirror_root_dir(root_id), "current.json")
+
+    def mirror_root_rejected_dir(self, root_id):
+        return os.path.join(self.mirror_root_dir(root_id), "rejected")
+
+    def mirror_conv_dir(self, thread_id):
+        return self.p("mirrors", "conversations", _safe_thread_id(thread_id))
+
+    def mirror_conv_generations_dir(self, thread_id):
+        return os.path.join(self.mirror_conv_dir(thread_id), "generations")
+
+    def mirror_conv_generation_dir(self, thread_id, gid):
+        return os.path.join(self.mirror_conv_generations_dir(thread_id), _safe_gid(gid))
+
+    def mirror_conv_current_path(self, thread_id):
+        return os.path.join(self.mirror_conv_dir(thread_id), "current.json")
+
+    def mirror_conv_rejected_dir(self, thread_id):
+        return os.path.join(self.mirror_conv_dir(thread_id), "rejected")
+
+    def staging_dir(self):
+        return self.p("mirrors", "staging")
+
+    def archive_dir(self):
+        return self.p("conversation-archive")
+
+    def archive_payload_dir(self, provider, session_id, fingerprint):
+        if provider not in PROVIDERS:
+            raise ValueError("bad provider %r" % (provider,))
+        return os.path.join(
+            self.archive_dir(), "payloads", provider,
+            _safe_component(session_id, SESSION_RE), _safe_component(fingerprint, _FPRINT_RE),
+        )
+
+    def archive_seed_path(self, host):
+        return self.p("authority", "archive-seeds", _safe_component(host, HOST_RE) + ".json")
+
+    def laptop_host_path(self):
+        return self.p("authority", "hosts", "laptop.json")
+
+    def mirror_index_dir(self):
+        return self.p("authority", "mirror-index")
+
+    def mirror_index_path(self, kind, key):
+        if kind == "root":
+            return os.path.join(self.mirror_index_dir(), "roots", _safe_root_id(key) + ".json")
+        if kind == "conversation":
+            return os.path.join(self.mirror_index_dir(), "conversations", _safe_thread_id(key) + ".json")
+        raise ValueError("bad mirror-index kind %r" % (kind,))
 
 
 def gate(env):
@@ -1697,7 +1853,426 @@ def cmd_watch(env, args):
 
 
 # ---------------------------------------------------------------------------
-# 9. command line
+# 10. P2 mirror records (D9-D14, D18; docs/tasks/remote-thread-mirroring-p2-plan.md)
+# ---------------------------------------------------------------------------
+#
+# Paths are methods on Env (section 2); this section holds the record
+# builders and validators. All of it is pure: nothing here touches the disk
+# except write_private_json, and nothing runs outside `shadow` (I1).
+#
+# Thread record: `latest_source_generation` / `latest_conversation_generation`
+# stay null until a generation is promoted; then they hold generation_pointer().
+# A thread's `error` field, when P2 sets it, is {code, message, at, details},
+# for example code `first_generation_over_cap` with details
+# {bytes, cap, contributors: [{path, bytes}]} (D10). Other thread fields are
+# unchanged by P2.
+
+SOURCE_GEN_SCHEMA = "thread-mirror-v2/source-generation"
+CONV_GEN_SCHEMA = "thread-mirror-v2/conversation-generation"
+MIRROR_INDEX_SCHEMA = "thread-mirror-v2/mirror-index"
+GEN_VERSION = 1
+
+GID_RE = re.compile(r"^[0-9]{20}-[0-9a-f]{8}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+GITLINK_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+ROOT_ID_RE = re.compile(r"^[0-9]{1,20}$")
+_FPRINT_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+SUBMODULE_STATES = ("initialized", "uninitialized")
+ROOT_KINDS = ("git", "plain")
+
+
+def _safe_component(value, rx):
+    """A single path component that matches `rx` and is not `.`/`..`."""
+    if not isinstance(value, str) or not rx.match(value) or value.strip(".") == "":
+        raise ValueError("unsafe path component %r" % (value,))
+    return value
+
+
+def _safe_root_id(value):
+    return _safe_component(value, ROOT_ID_RE)
+
+
+def _safe_gid(value):
+    return _safe_component(value, GID_RE)
+
+
+def _safe_thread_id(value):
+    if norm_uuid(value) != value:
+        raise ValueError("bad thread id %r" % (value,))
+    return value
+
+
+def new_generation_id(ts):
+    """Sorts by creation time: 20-digit nanoseconds, then 8 hex of entropy."""
+    return "%020d-%s" % (int(ts * 1e9), uuid.uuid4().hex[:8])
+
+
+def _iso_or_str(v):
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return iso(v)
+    return v
+
+
+def _sorted_unique(v):
+    if v is None:
+        return []
+    return sorted(set(v))
+
+
+def _take(fields, allowed, what):
+    unknown = sorted(set(fields) - set(allowed))
+    if unknown:
+        raise TypeError("%s: unknown field(s) %s" % (what, ", ".join(unknown)))
+
+
+_SOURCE_REQUIRED = (
+    "generation_id", "root", "root_id", "root_kind", "source_host", "thread_id",
+    "control_epoch", "worktree_lock", "created_at", "content_fingerprint",
+    "manifest_fingerprint", "byte_count",
+)
+_SOURCE_OPTIONAL = (
+    "base_generation", "submodules", "excluded_present", "lfs", "payload", "complete_hosts",
+)
+
+
+def source_generation_record(**fields):
+    """A source generation record (version 1). Missing required fields are
+    left null and reported by validate_generation_record; an unknown field
+    raises TypeError. `created_at` may be epoch seconds or an RFC 3339 string.
+    excluded_present and complete_hosts are stored sorted and unique."""
+    _take(fields, _SOURCE_REQUIRED + _SOURCE_OPTIONAL, "source_generation_record")
+    g = fields.get
+    lfs = g("lfs")
+    return {
+        "schema": SOURCE_GEN_SCHEMA,
+        "version": GEN_VERSION,
+        "generation_id": g("generation_id"),
+        "root": g("root"),
+        "root_id": g("root_id"),
+        "root_kind": g("root_kind"),
+        "source_host": g("source_host"),
+        "thread_id": g("thread_id"),
+        "control_epoch": g("control_epoch"),
+        "worktree_lock": g("worktree_lock"),
+        "created_at": _iso_or_str(g("created_at")),
+        "content_fingerprint": g("content_fingerprint"),
+        "manifest_fingerprint": g("manifest_fingerprint"),
+        "byte_count": g("byte_count"),
+        "base_generation": g("base_generation"),
+        "submodules": [dict(x) if isinstance(x, dict) else x for x in (g("submodules") or [])],
+        "excluded_present": _sorted_unique(g("excluded_present")),
+        "lfs": dict(lfs) if isinstance(lfs, dict) else {"pointer_files": 0, "unsmudged": False},
+        "payload": dict(g("payload") or {}),
+        "complete_hosts": _sorted_unique(g("complete_hosts")),
+    }
+
+
+_CONV_REQUIRED = (
+    "generation_id", "thread_id", "provider", "binding", "source_host",
+    "control_epoch", "created_at", "content_fingerprint",
+)
+_CONV_OPTIONAL = ("payload", "complete_hosts")
+
+
+def conversation_generation_record(**fields):
+    """A conversation generation record (version 1); same conventions as
+    source_generation_record. `binding` is {host, provider, session_id,
+    transcript_path}."""
+    _take(fields, _CONV_REQUIRED + _CONV_OPTIONAL, "conversation_generation_record")
+    g = fields.get
+    b = g("binding")
+    return {
+        "schema": CONV_GEN_SCHEMA,
+        "version": GEN_VERSION,
+        "generation_id": g("generation_id"),
+        "thread_id": g("thread_id"),
+        "provider": g("provider"),
+        "binding": dict(b) if isinstance(b, dict) else b,
+        "source_host": g("source_host"),
+        "control_epoch": g("control_epoch"),
+        "created_at": _iso_or_str(g("created_at")),
+        "content_fingerprint": g("content_fingerprint"),
+        "payload": dict(g("payload") or {}),
+        "complete_hosts": _sorted_unique(g("complete_hosts")),
+    }
+
+
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _rel_path_ok(v):
+    return (
+        isinstance(v, str) and v != "" and not v.startswith("/")
+        and ".." not in v.split("/") and "\x00" not in v
+    )
+
+
+def _hosts_problems(name, v, out):
+    if not isinstance(v, list) or not all(isinstance(h, str) and HOST_RE.match(h) for h in v):
+        out.append("%s: must be a list of host aliases" % name)
+    elif v != sorted(set(v)):
+        out.append("%s: must be sorted and unique" % name)
+
+
+def _payload_problems(v, out):
+    if not isinstance(v, dict):
+        out.append("payload: must be an object")
+        return
+    for k, h in v.items():
+        if not isinstance(k, str) or k in ("", ".", "..") or "/" in k or "\x00" in k:
+            out.append("payload: unsafe name %r" % (k,))
+        if not isinstance(h, str) or not HEX64_RE.match(h):
+            out.append("payload[%s]: not a sha256 hex" % (k,))
+
+
+def _common_problems(rec, out):
+    gid = rec.get("generation_id")
+    if not isinstance(gid, str) or not GID_RE.match(gid):
+        out.append("generation_id: bad format")
+    tid = rec.get("thread_id")
+    if norm_uuid(tid) != tid or tid is None:
+        out.append("thread_id: not a canonical uuid")
+    sh = rec.get("source_host")
+    if not isinstance(sh, str) or not HOST_RE.match(sh) or sh.strip(".") == "":
+        out.append("source_host: bad host alias")
+    ce = rec.get("control_epoch")
+    if not _is_int(ce) or ce < 0:
+        out.append("control_epoch: must be a non-negative integer")
+    ca = rec.get("created_at")
+    if not isinstance(ca, str) or parse_iso(ca) is None:
+        out.append("created_at: must be an RFC 3339 string")
+    cf = rec.get("content_fingerprint")
+    if not isinstance(cf, str) or not HEX64_RE.match(cf):
+        out.append("content_fingerprint: not a sha256 hex")
+    _payload_problems(rec.get("payload"), out)
+    _hosts_problems("complete_hosts", rec.get("complete_hosts"), out)
+
+
+def validate_generation_record(rec):
+    """-> list of problems; empty means valid. Checks the schema and version,
+    required keys and types, path-safe ids and 64-hex hashes. Never raises."""
+    if not isinstance(rec, dict):
+        return ["record: not an object"]
+    out = []
+    schema = rec.get("schema")
+    if rec.get("version") != GEN_VERSION or not _is_int(rec.get("version")):
+        out.append("version: must be %d" % GEN_VERSION)
+    if schema == SOURCE_GEN_SCHEMA:
+        required = _SOURCE_REQUIRED + _SOURCE_OPTIONAL
+    elif schema == CONV_GEN_SCHEMA:
+        required = _CONV_REQUIRED + _CONV_OPTIONAL
+    else:
+        return out + ["schema: unknown %r" % (schema,)]
+    for k in required:
+        if k not in rec:
+            out.append("%s: missing" % k)
+    if out and any(x.endswith(": missing") for x in out):
+        return out
+    _common_problems(rec, out)
+    if schema == SOURCE_GEN_SCHEMA:
+        _source_problems(rec, out)
+    else:
+        _conversation_problems(rec, out)
+    return out
+
+
+def _source_problems(rec, out):
+    if not _rel_path_ok(rec["root"]):
+        out.append("root: must be a home-relative path")
+    rid = rec["root_id"]
+    if not isinstance(rid, str) or not ROOT_ID_RE.match(rid):
+        out.append("root_id: must be digits")
+    if rec["root_kind"] not in ROOT_KINDS:
+        out.append("root_kind: must be git or plain")
+    wl = rec["worktree_lock"]
+    if not isinstance(wl, str) or not ROOT_ID_RE.match(wl):
+        out.append("worktree_lock: must be a lock id (digits)")
+    mf = rec["manifest_fingerprint"]
+    if not isinstance(mf, str) or not HEX64_RE.match(mf):
+        out.append("manifest_fingerprint: not a sha256 hex")
+    bc = rec["byte_count"]
+    if not _is_int(bc) or bc < 0:
+        out.append("byte_count: must be a non-negative integer")
+    bg = rec["base_generation"]
+    if bg is not None and (not isinstance(bg, str) or not GID_RE.match(bg)):
+        out.append("base_generation: must be null or a generation id")
+    sm = rec["submodules"]
+    if not isinstance(sm, list):
+        out.append("submodules: must be a list")
+    else:
+        for i, x in enumerate(sm):
+            if not isinstance(x, dict):
+                out.append("submodules[%d]: not an object" % i)
+                continue
+            if not _rel_path_ok(x.get("path")):
+                out.append("submodules[%d].path: bad path" % i)
+            if x.get("state") not in SUBMODULE_STATES:
+                out.append("submodules[%d].state: bad state" % i)
+            gl = x.get("gitlink")
+            if not isinstance(gl, str) or not GITLINK_RE.match(gl):
+                out.append("submodules[%d].gitlink: not an object id" % i)
+            fp = x.get("fingerprint")
+            if not (isinstance(fp, str) and HEX64_RE.match(fp)) and not (
+                fp is None and x.get("state") == "uninitialized"
+            ):
+                out.append("submodules[%d].fingerprint: not a sha256 hex" % i)
+    ex = rec["excluded_present"]
+    if not isinstance(ex, list) or not all(_rel_path_ok(x) for x in ex):
+        out.append("excluded_present: must be a list of relative paths")
+    elif ex != sorted(set(ex)):
+        out.append("excluded_present: must be sorted and unique")
+    lfs = rec["lfs"]
+    if not (
+        isinstance(lfs, dict) and _is_int(lfs.get("pointer_files")) and lfs["pointer_files"] >= 0
+        and isinstance(lfs.get("unsmudged"), bool)
+    ):
+        out.append("lfs: must be {pointer_files:int, unsmudged:bool}")
+
+
+def _conversation_problems(rec, out):
+    prov = rec["provider"]
+    if prov not in PROVIDERS:
+        out.append("provider: unknown")
+    b = rec["binding"]
+    if not isinstance(b, dict):
+        out.append("binding: must be an object")
+        return
+    bh = b.get("host")
+    if not isinstance(bh, str) or not HOST_RE.match(bh):
+        out.append("binding.host: bad host alias")
+    if b.get("provider") != prov:
+        out.append("binding.provider: must equal provider")
+    sid = b.get("session_id")
+    if not isinstance(sid, str) or not SESSION_RE.match(sid) or sid.strip(".") == "":
+        out.append("binding.session_id: unsafe")
+    tp = b.get("transcript_path")
+    if tp is not None and not isinstance(tp, str):
+        out.append("binding.transcript_path: must be a string or null")
+
+
+def generation_pointer(rec):
+    """The summary kept in a thread's latest_source_generation /
+    latest_conversation_generation once a generation is promoted."""
+    return {
+        "generation_id": rec["generation_id"],
+        "created_at": rec["created_at"],
+        "content_fingerprint": rec["content_fingerprint"],
+        "source_host": rec["source_host"],
+        "control_epoch": rec["control_epoch"],
+        "complete_hosts": list(rec["complete_hosts"]),
+    }
+
+
+def current_pointer(rec, ts):
+    """The body of current.json beside a mirror's generations/."""
+    return {
+        "generation_id": rec["generation_id"],
+        "promoted_at": iso(ts),
+        "control_epoch": rec["control_epoch"],
+        "content_fingerprint": rec["content_fingerprint"],
+    }
+
+
+def mirror_index_record(kind, key, ts=None):
+    """An empty authority/mirror-index record for a root (key = root_id) or a
+    conversation (key = thread_id)."""
+    return {
+        "schema": MIRROR_INDEX_SCHEMA,
+        "version": GEN_VERSION,
+        "kind": kind,
+        "key": key,
+        "current": None,
+        "generations": {},
+        "rejected": [],
+        "updated_at": iso(ts) if ts is not None else None,
+    }
+
+
+def mirror_index_entry(rec):
+    """The per-generation metadata kept in a mirror-index record."""
+    return {
+        "created_at": rec["created_at"],
+        "complete_hosts": list(rec["complete_hosts"]),
+        "base_generation": rec.get("base_generation"),
+        "control_epoch": rec["control_epoch"],
+    }
+
+
+def validate_mirror_index(rec):
+    """-> list of problems for a mirror-index record; empty means valid."""
+    if not isinstance(rec, dict):
+        return ["record: not an object"]
+    out = []
+    if rec.get("schema") != MIRROR_INDEX_SCHEMA:
+        out.append("schema: unknown")
+    if rec.get("version") != GEN_VERSION or not _is_int(rec.get("version")):
+        out.append("version: must be %d" % GEN_VERSION)
+    kind, key = rec.get("kind"), rec.get("key")
+    if kind == "root":
+        if not isinstance(key, str) or not ROOT_ID_RE.match(key):
+            out.append("key: root_id must be digits")
+    elif kind == "conversation":
+        if norm_uuid(key) != key or key is None:
+            out.append("key: thread_id must be a canonical uuid")
+    else:
+        out.append("kind: must be root or conversation")
+    cur = rec.get("current")
+    if cur is not None and (not isinstance(cur, str) or not GID_RE.match(cur)):
+        out.append("current: must be null or a generation id")
+    gens = rec.get("generations")
+    if not isinstance(gens, dict):
+        out.append("generations: must be an object")
+    else:
+        for gid, e in gens.items():
+            if not GID_RE.match(gid) or not isinstance(e, dict):
+                out.append("generations[%s]: bad entry" % gid)
+                continue
+            if not isinstance(e.get("created_at"), str):
+                out.append("generations[%s].created_at: must be a string" % gid)
+            _hosts_problems("generations[%s].complete_hosts" % gid, e.get("complete_hosts"), out)
+            bg = e.get("base_generation")
+            if bg is not None and (not isinstance(bg, str) or not GID_RE.match(bg)):
+                out.append("generations[%s].base_generation: bad" % gid)
+            if not _is_int(e.get("control_epoch")):
+                out.append("generations[%s].control_epoch: must be an integer" % gid)
+        if isinstance(cur, str) and cur not in gens:
+            out.append("current: not among generations")
+    rj = rec.get("rejected")
+    if not isinstance(rj, list):
+        out.append("rejected: must be a list")
+    else:
+        for i, x in enumerate(rj):
+            if not (isinstance(x, dict) and isinstance(x.get("generation_id"), str)
+                    and isinstance(x.get("reason"), str) and isinstance(x.get("at"), str)):
+                out.append("rejected[%d]: must be {generation_id, reason, at}" % i)
+    ua = rec.get("updated_at")
+    if ua is not None and not isinstance(ua, str):
+        out.append("updated_at: must be a string or null")
+    return out
+
+
+def write_private_json(path, obj):
+    """Atomic JSON write: directories this call creates are 0700 whatever the
+    umask, the file is 0600."""
+    missing = []
+    d = os.path.dirname(os.path.abspath(path))
+    while d and not os.path.isdir(d):
+        missing.append(d)
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    for m in reversed(missing):
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(m, 0o700)
+        os.chmod(m, 0o700)
+    private_dir(os.path.dirname(os.path.abspath(path)))
+    write_json_atomic(path, obj)
+
+
+# ---------------------------------------------------------------------------
+# 11. command line
 # ---------------------------------------------------------------------------
 
 USAGE = """\
