@@ -1,6 +1,6 @@
 # Remote thread mirroring and control
 
-Status: design accepted. P0 and P1 are built in shadow mode (2026-11-22, contract below). The 2026-11-24 revision (heavy roots, shared control plane) is accepted and amends P2 to P4. Everything stays behind the `thread_mirroring.mode` flag with current `rw` behavior as the default until the prototype passes the validation phases below.
+Status: design accepted. P0 and P1 are built in shadow mode (2026-11-22, contract below). P2 is built in shadow mode with its automated proofs passing (2026-11-25, "P2 build outcomes" at the end); its real-host drills are still pending. The 2026-11-24 revision (heavy roots, shared control plane) is accepted and amends P2 to P4. Everything stays behind the `thread_mirroring.mode` flag with current `rw` behavior as the default until the prototype passes the validation phases below.
 
 Related current-system documentation:
 
@@ -650,3 +650,54 @@ These are Kalem's, by hand, and rw never guesses at them.
 
 - S1 decompilation: on the mini, clear `~/Developer/decompilation` (the first generation then arrives as a full bundle plus the included ignored set; its 2.5 GB of snapshots are excluded by the manifest and must be re-pulled there if that lane needs them), remove the `~/Developer/idol-app` and `~/Developer/rea` symlinks, and on the laptop retire the stale `idol-app` record (F8) with `rw forget ~/Developer/idol-app --force` or `rw reclaim --force`, whichever `rw doctor` recommends for a record with no live endpoints. Anything on the mini worth keeping (the 187 newer cutai files, F4) is copied to the laptop first.
 - S2 (optional, enables attach and fresh `show` from the mini while the laptop is awake, D13 and D17): add the mini's `~/.ssh/id_ed25519.pub` to the laptop's `~/.ssh/authorized_keys` and a `Host laptop` entry with the MagicDNS name in the mini's `~/.ssh/config.local`. Without it everything in this revision still works; laptop-controlled threads are then view-only from elsewhere.
+
+## P2 build outcomes (2026-11-25)
+
+Built from `docs/tasks/remote-thread-mirroring-p2-plan.md` on branch `feat/remote-thread-mirroring`, shadow mode only, `mode: "off"` still the shipped default. Codes continue the P0/P1 contract (I17 on), the findings (F11 on) and the risks (R12 on). The automated proofs P2-P01 to P2-P14 pass in sandbox tests; P2-P06 and P2-P07 still need the real-host measurements and drills in `tmux/local-plugins/tmux-remote-workspaces/tests/p2-evidence/README.md`.
+
+### Files
+
+| Path (under `tmux/local-plugins/tmux-remote-workspaces/`) | Role |
+|---|---|
+| `libexec/threads/mirror_store.py` | Generation staging, hash checks, immutable promotion, epoch-checked registration, rejection, crash reconcile |
+| `libexec/threads/mirror_transport.py` | Push (`receive-generation`), pull (`fetch-generation`, `mark-complete`) as safe tar streams over the authority's ssh alias |
+| `libexec/threads/mirror_rules.py` | `mirror-ignore` parsing, section selection, git's own ignore engine, scan, size cap, notice, `never_mirror` eligibility, the future `take` refusal predicate |
+| `libexec/threads/mirror_source.py` | Portable git/plain source capture, nested submodule units, validation by reconstruction, pull packer, sandbox materialization |
+| `libexec/threads/mirror_conv.py` | Adapter enumeration, one-time neutral archive seed, hot conversation generations, sandbox materialization |
+| `libexec/threads/mirror_loop.py` | The per-host mirror loop (10/30 s deadlines, Watchman settle), pulls, archive chunks, retention |
+| `libexec/threads/control_plane.py` | `rw threads list`, the control revision, `watch --control --host laptop`, the laptop client and `feed.json` |
+| `scripts/threads-launch.sh` | Plugin launch of the client and the mirror loop, shadow only |
+| `mirror-ignore` | D9 manifest |
+| `libexec/adapters/{claude,pi}` | `enumerate`; atomic `install` |
+| `../tmux-agent-sessions/picker/` and `scripts/rw-picker.sh` | Remote-thread rows from `feed.json`; the `prefix e` cap confirmation |
+
+### Decisions
+
+- I17 Sibling modules receive the rwthreads module injected as `rt` (`_bind_siblings`) instead of importing the script a second time. Every new command sits behind the I1 gate; the off/control gate test iterates `P2_COMMANDS`.
+- I18 Promotion order: validate outside the lock, then under the authority lock re-check controller, epoch and (for a root) the worktree lock, rename staging to `generations/<gid>`, register the mirror-index entry and the thread's `latest_*_generation`, and only then replace `current.json`. `reconcile-mirrors` removes dead staging, removes a renamed but unregistered generation, and repairs a `current.json` that is behind the index. Refused payloads stay under `rejected/` with their reason and in the index's `rejected` list.
+- I19 `complete_hosts` lists the hosts holding a promoted copy of a generation. A pushing controller does not keep its own copy (its live workspace is the owner state); a puller reports itself with `mark-complete`. Registration never touches the journal, its waiters or the hook; it bumps the control revision.
+- I20 The laptop's alias is `laptop` whenever neither the short hostname nor `host-alias` names the authority or a configured worker; nothing is written on the laptop. `RW_THREADS_FAKE_HOSTNAME` is the test seam.
+- I21 Source payload: `git/{bundle,state.json,staged.patch,unstaged.patch,untracked.list}`, `tree.json` (untracked and included ignored content, symlinks, modes) and new `objects/<sha256>`; a plain root has only `tree.json` and objects. Each initialized submodule is a unit under `submodules/<path>/.git/`. The destination object store is a bare repo per root (and per module) with `gc.auto=0`, refs under `refs/gen/<gid>/`, plus `files/<sha256>`. Conversation payload: the exact `session.jsonl` and neutral `meta.json`.
+- I22 The source content fingerprint is semantic: file contents, modes and symlink targets of the materialized tree, HEAD and branch state, refs, the index, gitlinks, every unit's fingerprint and the manifest fingerprint; never mtimes. A capture whose fingerprint changes between the two reads is abandoned. "Unchanged" also requires the same epoch and source host, so a new controller gets its own generation.
+- I23 `mirror-now <id> --allow-size` sets `mirror_allow_size` on the root's mirror-index record and clears a `first_generation_over_cap` error; it never calls handoff or changes ownership.
+- I24 A submodule committed ahead of the superproject's gitlink is carried, not refused: the record keeps both `gitlink` and `head`, and validation checks each.
+- I25 `Store.save_thread` bumps `authority/control-revision`, which wakes only `authority/control-waiters/`. A heartbeat writes `hosts/laptop.json` without a bump; the client refreshes `feed.json`'s `confirmed_at` on every heartbeat it sends, so the picker can mark a feed stale.
+- I26 Retention: outside retention a conversation or root keeps only its current generation; a retained one (working, recent, pinned, or a root with a pinned thread) keeps its current generation and the one before it. A base generation is not a dependency (complete `tree.json`, objects kept while any kept tree lists them, commits reachable from the kept generation's own refs). Objects younger than 600 s are never pruned, since a promotion may be about to reference them.
+- I27 Picker: `ctrl-v` (or `C-a v`) views a remote-thread row, because bare letters type into the picker's query (D104); `enter` and `C-a T` do nothing on such a row. The view popup opens after the picker exits, since tmux draws one popup per client. Duplicate suppression is recorded as D113 in `docs/tmux-agent-sessions.md`.
+- I28 Watchman: one persistent `watchman -j` subscription process per locally controlled root with `settle`; the periodic pass always remains and covers a missing or failing Watchman.
+- I29 The archive seed reads each enumerated provider file directly with the stat/hash/copy/stat/hash check instead of `export`. A partial tail older than an hour is skipped rather than deferring the completion marker forever.
+
+### Findings and outcomes
+
+- F11 Fixed. Retention read only the superproject's `tree.json`, so a current generation's submodule unit objects counted as unreferenced and would have been deleted once older than the grace period, breaking that generation. Every `tree.json` of a kept generation is now read.
+- F12 Fixed. Keeping every base of a kept generation kept a root's whole incremental chain forever.
+- F13 Fixed. Retention removed nothing from a retained thread, so a working conversation stored a full transcript copy every 10 seconds. Retained mirrors are thinned to two generations (I26). This narrows the plan's "remove only outside retention" to "remove only superseded or out-of-retention generations".
+- F14 Open. The client and mirror-loop tests rely on wait windows of a few seconds and failed occasionally while other heavy test files ran concurrently; alone they pass.
+
+### Risks
+
+- R12 Each conversation generation is a full transcript copy (up to two per retained thread on each host). Bounded, but a large transcript costs its size again per generation.
+- R13 The archive seed opens one ssh connection per transcript, so the laptop's first seed is slow; it is resumable and runs in budgeted chunks.
+- R14 The Watchman JSON protocol path is tested only against a fake; the real-host drills must confirm it, or the periodic pass is what runs.
+- R15 The picker's view popup and the `prefix e` cap rows are untested against a live tmux.
+- R16 The mirror loop and client start from the tmux plugin. The authority runs its loop only while its tmux server runs (F9: the mini's server was not running), so the archive seed and authority-side mirroring wait for it.
