@@ -150,6 +150,43 @@ passes the value recorded on the endpoint at handoff time. Tokens are
 re-validated against a safe charset before splicing (this is a public CLI
 surface).
 
+### Atomic install
+
+`install` places the transcript atomically on either machine: the rewritten
+transcript is validated first (every line parses as JSON, no `cwd` left that
+is not the destination; for pi the header carries the snapshot's session id
+and, when it records a cwd, the destination), then written to a private
+temporary file in the destination directory (`.rw-install.*`, never a
+`*.jsonl` name) and renamed into place. On a worker the stream is checked
+against the local checksum before the rename. A failure leaves any previous
+transcript untouched and no temporary behind. Claude trust seeding happens
+only after the rename. Pi installs the exact recorded session: the header id
+must equal the manifest's `session_id`, and when the manifest carries
+`provider_file` (pi's own `<timestamp>_<id>.jsonl` name for that id) exactly
+that file name is used; `resume-cmd` resolves a path argument to that same
+name, never to the newest file in the project.
+
+## Internal: `enumerate`
+
+Not part of the five-subcommand contract. `enumerate` (no arguments) prints
+one JSON object per line, sorted bytewise by `provider_path`:
+
+```json
+{"provider":"claude","session_id":"...","provider_path":"/abs/file.jsonl","project_path":"/abs/or/null","mtime":1795653066.23,"size":48}
+```
+
+Claude lists `~/.claude/projects/*/*.jsonl` (session id from the file name,
+`project_path` from the first string `cwd` the transcript records, never
+decoded from the slug); pi lists `~/.pi/agent/sessions/*/*.jsonl` (session id
+and `cwd` from the header line, falling back to the file name). Read-only,
+local, no network; credentials (`~/.claude.json`, `.credentials*`, pi auth
+files) are never opened. The thread-mirror archive seed
+(`libexec/threads/mirror_conv.py`) is the only caller.
+
+Test seam: when `RW_ADAPTER_CALL_LOG` names a file, every adapter invocation
+appends `<provider> <subcommand>` to it, so a test can prove a subcommand did
+not run.
+
 ## Smoke test
 
 `./smoke-test` is an on-demand dev tool, not wired into tmux anywhere. For

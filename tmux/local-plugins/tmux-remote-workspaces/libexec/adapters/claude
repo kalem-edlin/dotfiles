@@ -27,6 +27,7 @@ Usage:
   claude install --snapshot <dir> --dest-path <path> [--worker <alias>]
   claude resume-cmd --dest-path <path> --session-id <uuid> [--fork] [--mode-flags <flags>]
   claude transcript-path --session-id <uuid> --project-path <path>
+  claude enumerate
 EOF
 }
 
@@ -51,6 +52,16 @@ claude_slug() {
 }
 
 claude_projects_root_local() { printf '%s/.claude/projects\n' "$HOME"; }
+
+# claude_validate_install <file> <dest-path>
+# What install checks before the rename: the file is non-empty, every line
+# parses as JSON, and no object still carries a cwd other than <dest-path>.
+claude_validate_install() {
+  ca_jsonl_valid "$1" || return 1
+  jq -R -n --arg cwd "$2" \
+    '[inputs | fromjson | select(type == "object" and has("cwd") and .cwd != $cwd)] | length == 0' \
+    "$1" 2>/dev/null | grep -qx true
+}
 
 # claude_trust_script <path>
 # A shell script (run where the agent resumes) that records <path> as a
@@ -293,6 +304,12 @@ cmd_install() {
   # the correct project slug dir (smoke lane w5). Only objects that carry a
   # cwd key are re-encoded; jq's re-encoding is safe here because claude
   # reads these lines with a real JSON parser.
+  printf '%s' "$session_id" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$' ||
+    ca_die "snapshot session_id '$session_id' is not a safe transcript name." 1
+
+  # Atomic: the rewritten transcript is validated (every line is JSON, no
+  # cwd left that is not the destination) and renamed into place from a
+  # private same-directory temporary file; only then is trust seeded.
   local rewritten
   rewritten="$(mktemp "${TMPDIR:-/tmp}/rw-claude-install.XXXXXX")"
   if ! jq -c --arg cwd "$dest_path" \
@@ -301,9 +318,13 @@ cmd_install() {
     rm -f "$rewritten"
     ca_die "failed to rewrite transcript cwd fields for $dest_path." 1
   fi
+  if ! claude_validate_install "$rewritten" "$dest_path"; then
+    rm -f "$rewritten"
+    ca_die "rewritten transcript failed validation for $dest_path; nothing installed." 1
+  fi
 
   if [ -n "$worker" ]; then
-    if ! ca_ssh_run "$worker" "umask 077 && mkdir -p \"\$HOME/.claude/projects/${slug}\" && cat > \"\$HOME/.claude/projects/${slug}/${session_id}.jsonl\" && chmod 600 \"\$HOME/.claude/projects/${slug}/${session_id}.jsonl\"" <"$rewritten"; then
+    if ! ca_install_remote "$worker" "$rewritten" ".claude/projects/${slug}" "${session_id}.jsonl"; then
       rm -f "$rewritten"
       ca_die "failed to install claude transcript on worker '$worker'." 1
     fi
@@ -312,9 +333,10 @@ cmd_install() {
   else
     local dest_dir
     dest_dir="$(claude_projects_root_local)/$slug"
-    mkdir -p "$dest_dir"
-    cp -p "$rewritten" "$dest_dir/$session_id.jsonl"
-    chmod 600 "$dest_dir/$session_id.jsonl"
+    if ! ca_install_local "$rewritten" "$dest_dir" "$session_id.jsonl" claude_validate_install "$dest_path"; then
+      rm -f "$rewritten"
+      ca_die "failed to install claude transcript into $dest_dir." 1
+    fi
     rm -f "$rewritten"
     printf 'installed claude transcript: %s/%s.jsonl\n' "$dest_dir" "$session_id"
   fi
@@ -425,8 +447,43 @@ cmd_transcript_path() {
   printf '%s\n' "$file"
 }
 
+# ---------------------------------------------------------------------------
+# enumerate
+#
+# Internal (P2 archive seed, not part of the handoff contract): one JSON
+# object per line for every transcript under ~/.claude/projects/*/*.jsonl,
+# sorted bytewise by provider_path:
+#   {provider, session_id, provider_path, project_path, mtime, size}
+# project_path is the first string `cwd` the transcript itself records (never
+# decoded from the lossy slug), or null. Read-only and local; nothing else in
+# ~/.claude (credentials, ~/.claude.json) is opened.
+# ---------------------------------------------------------------------------
+cmd_enumerate() {
+  [ $# -eq 0 ] || ca_die "enumerate: takes no arguments" 1
+  ca_need_jq
+  local root file sid ms mtime size
+  root="$(claude_projects_root_local)"
+  [ -d "$root" ] || exit 0
+  find "$root" -mindepth 2 -maxdepth 2 -type f -name '*.jsonl' 2>/dev/null | LC_ALL=C sort |
+    while IFS= read -r file; do
+      sid="$(basename "$file")"
+      sid="${sid%.jsonl}"
+      printf '%s' "$sid" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$' || continue
+      ms="$(ca_stat_mtime_size "$file")" || continue
+      mtime="${ms% *}"
+      size="${ms#* }"
+      head -n 200 "$file" 2>/dev/null | jq -cnR --arg provider "$PROVIDER" --arg sid "$sid" \
+        --arg path "$file" --argjson mtime "$mtime" --argjson size "$size" \
+        '([inputs | fromjson? | objects | .cwd? | strings][0]) as $cwd
+         | {provider: $provider, session_id: $sid, provider_path: $path, project_path: $cwd,
+            mtime: $mtime, size: $size}'
+    done
+}
+
+ca_log_call "$PROVIDER" "$cmd"
 case "$cmd" in
   detect) cmd_detect "$@" ;;
+  enumerate) cmd_enumerate "$@" ;;
   transcript-path) cmd_transcript_path "$@" ;;
   versions) cmd_versions "$@" ;;
   export) cmd_export "$@" ;;

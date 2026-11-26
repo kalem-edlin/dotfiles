@@ -30,6 +30,11 @@ if cmd == "push":
     staging = ms.new_staging(env, "conversation", tid)
     with open(os.path.join(staging, "session.jsonl"), "w") as f:
         f.write(json.dumps({"text": text}) + "\n")
+    # The conversation validator (mirror_conv, W5) requires consistent neutral metadata.
+    rt.write_private_json(os.path.join(staging, "meta.json"), {
+        "provider": "claude", "session_id": sid, "source_host": env.host(), "source_home": env.home,
+        "source_project_path": "/tmp/core-driver", "root": None,
+        "provider_path": "/tmp/core-driver/%s.jsonl" % sid, "captured_at": rt.iso(rt.now_ts())})
     payload = ms.hash_payload(staging)
     ts = rt.now_ts()
     rec = rt.conversation_generation_record(

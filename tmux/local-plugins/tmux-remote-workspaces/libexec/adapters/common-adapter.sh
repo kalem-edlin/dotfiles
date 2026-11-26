@@ -333,3 +333,70 @@ ca_require() {
   local value="$1" flag="$2"
   [ -n "$value" ] || ca_die "missing required argument: $flag" 1
 }
+
+# ---------------------------------------------------------------------------
+# P2 additions: call log, transcript enumeration helpers, atomic install.
+# ---------------------------------------------------------------------------
+
+# ca_log_call <provider> <subcommand>
+# Test seam: when RW_ADAPTER_CALL_LOG names a file, append one
+# "<provider> <subcommand>" line per adapter invocation, so a test can prove
+# which subcommands ran (e.g. that a completed archive seed never
+# enumerates again). A no-op otherwise.
+ca_log_call() {
+  [ -n "${RW_ADAPTER_CALL_LOG:-}" ] || return 0
+  printf '%s %s\n' "$1" "$2" >>"$RW_ADAPTER_CALL_LOG" 2>/dev/null || true
+}
+
+# ca_stat_mtime_size <file> -- "<epoch seconds, fractional if known> <bytes>".
+# GNU stat is tried first (BSD stat rejects -c), then BSD stat.
+ca_stat_mtime_size() {
+  local out
+  out="$(stat -c '%.9Y %s' "$1" 2>/dev/null)" || out="$(stat -f '%Fm %z' "$1" 2>/dev/null)" || return 1
+  case "$out" in
+    [0-9]*.[0-9]*\ [0-9]*) printf '%s\n' "$out" ;;
+    [0-9]*\ [0-9]*) printf '%s\n' "$out" ;;
+    *) return 1 ;;
+  esac
+}
+
+# ca_jsonl_valid <file> -- non-empty, and every line parses as JSON.
+ca_jsonl_valid() {
+  [ -s "$1" ] || return 1
+  jq -R 'fromjson | empty' "$1" >/dev/null 2>&1
+}
+
+# ca_install_local <source-file> <dest-dir> <dest-name> <validator> [validator args...]
+# Atomic placement: a private temporary file in the destination directory
+# (never named *.jsonl, so no provider scan can pick it up), validated by
+# `<validator> <tmp> [args...]`, then renamed into place. A failure leaves
+# any previous file as it was and no temporary behind. New directories are
+# 0700, the file is 0600. CA_INSTALL_MTIME_REF, when set, is a file whose
+# mtime the installed file takes (applied before the rename).
+ca_install_local() {
+  local src="$1" dir="$2" name="$3" validator="$4" tmp
+  shift 4
+  (umask 077 && mkdir -p "$dir") || return 1
+  tmp="$(umask 077 && mktemp "$dir/.rw-install.XXXXXX")" || return 1
+  if ! cp "$src" "$tmp" || ! chmod 600 "$tmp" || ! "$validator" "$tmp" "$@"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if [ -n "${CA_INSTALL_MTIME_REF:-}" ]; then
+    touch -r "$CA_INSTALL_MTIME_REF" "$tmp" 2>/dev/null || true
+  fi
+  if ! mv -f "$tmp" "$dir/$name"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+# ca_install_remote <worker> <source-file> <dest-dir-relative-to-HOME> <dest-name>
+# The same shape on a worker: stream into a private temporary file in the
+# destination directory, compare its checksum with the (already validated)
+# local source, then rename. dir and name must be plain safe characters.
+ca_install_remote() {
+  local worker="$1" src="$2" rel="$3" name="$4" sum
+  sum="$(cksum <"$src")" || return 1
+  ca_ssh_run "$worker" "umask 077 && d=\"\$HOME/${rel}\" && mkdir -p \"\$d\" && tmp=\"\$(mktemp \"\$d/.rw-install.XXXXXX\")\" && { { cat >\"\$tmp\" && [ \"\$(cksum <\"\$tmp\")\" = '${sum}' ] && chmod 600 \"\$tmp\" && mv -f \"\$tmp\" \"\$d/${name}\"; } || { rm -f \"\$tmp\"; exit 1; }; }" <"$src"
+}

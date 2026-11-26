@@ -27,6 +27,7 @@ Usage:
   pi export --session-id <id-or-path> --project-path <path> --out <dir> [--worker <alias>]
   pi install --snapshot <dir> --dest-path <path> [--worker <alias>]
   pi resume-cmd --dest-path <path> --session-id <id-or-path> [--fork]
+  pi enumerate
 EOF
 }
 
@@ -49,6 +50,16 @@ pi_slug() {
 }
 
 pi_sessions_root_local() { printf '%s/.pi/agent/sessions\n' "$HOME"; }
+
+# pi_validate_install <file> <dest-path> <session-id>
+# What install checks before the rename: non-empty, every line parses as
+# JSON, and the header (line 1) carries this session id and, when it records
+# a cwd, exactly the destination path.
+pi_validate_install() {
+  ca_jsonl_valid "$1" || return 1
+  head -n1 "$1" | jq -e --arg cwd "$2" --arg id "$3" \
+    'type == "object" and .id == $id and ((has("cwd") | not) or .cwd == $cwd)' >/dev/null 2>&1
+}
 
 # pi_transcript_id <id-or-path> -- the session id a transcript reference
 # names: an id as given, or for a path pi's own `<timestamp>_<id>.jsonl`
@@ -305,6 +316,25 @@ cmd_install() {
   [ -n "$(pi_transcript_id "$sid")" ] || ca_die "pi transcript header has no usable session id; cannot install it resumably." 1
   basename_out="${ts:-session}_${sid}.jsonl"
 
+  # The exact recorded session, never one chosen by recency: the snapshot's
+  # manifest must name this same session id, and when it records the source
+  # file name (pi's own `<timestamp>_<id>.jsonl`, carrying this id) that exact
+  # name is the one installed.
+  local want recorded_file
+  want="$(pi_transcript_id "$(ca_manifest_field "$snapshot" "session_id")")"
+  if [ -n "$want" ] && [ "$want" != "$sid" ]; then
+    ca_die "snapshot manifest names session '$want' but the transcript header is session '$sid'; refusing to install." 1
+  fi
+  recorded_file="$(ca_manifest_field "$snapshot" "provider_file")"
+  if [ -n "$recorded_file" ]; then
+    case "$recorded_file" in
+      *"_${sid}.jsonl")
+        printf '%s' "$recorded_file" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$' &&
+          basename_out="$recorded_file"
+        ;;
+    esac
+  fi
+
   # Rewrite the session header's cwd (line 1, `{"type":"session",...,"cwd"}`)
   # to the destination path; every other line is copied byte for byte.
   local rewritten header
@@ -319,9 +349,14 @@ cmd_install() {
     printf '%s\n' "$header"
     tail -n +2 "$transcript"
   } >"$rewritten"
+  if ! pi_validate_install "$rewritten" "$dest_path" "$sid"; then
+    rm -f "$rewritten"
+    ca_die "rewritten pi transcript failed validation for $dest_path; nothing installed." 1
+  fi
 
+  # Atomic: private same-directory temporary file, validated, then renamed.
   if [ -n "$worker" ]; then
-    if ! ca_ssh_run "$worker" "umask 077 && mkdir -p \"\$HOME/.pi/agent/sessions/${slug}\" && cat > \"\$HOME/.pi/agent/sessions/${slug}/${basename_out}\" && chmod 600 \"\$HOME/.pi/agent/sessions/${slug}/${basename_out}\"" <"$rewritten"; then
+    if ! ca_install_remote "$worker" "$rewritten" ".pi/agent/sessions/${slug}" "$basename_out"; then
       rm -f "$rewritten"
       ca_die "failed to install pi transcript on worker '$worker'." 1
     fi
@@ -330,10 +365,11 @@ cmd_install() {
   else
     local dest_dir
     dest_dir="$(pi_sessions_root_local)/$slug"
-    mkdir -p "$dest_dir"
-    cp "$rewritten" "$dest_dir/$basename_out"
-    chmod 600 "$dest_dir/$basename_out"
-    touch -r "$transcript" "$dest_dir/$basename_out" 2>/dev/null || true
+    if ! CA_INSTALL_MTIME_REF="$transcript" \
+      ca_install_local "$rewritten" "$dest_dir" "$basename_out" pi_validate_install "$dest_path" "$sid"; then
+      rm -f "$rewritten"
+      ca_die "failed to install pi transcript into $dest_dir." 1
+    fi
     rm -f "$rewritten"
     printf 'installed pi transcript: %s/%s\n' "$dest_dir" "$basename_out"
   fi
@@ -378,14 +414,28 @@ cmd_resume_cmd() {
   # install wrote into the destination project's sessions dir, falling back
   # to pi's own lookup by id. `command ls`: ls is commonly aliased (eza) in
   # the interactive shell this is typed into.
-  local id slug pre="" session_ref
+  # Exactness: a path that exists is used as is; else the very file name it
+  # records, installed in the destination project's sessions dir; else the
+  # session id matched against `<timestamp>_<id>.jsonl` (a name carries one
+  # session id, so this is never "the newest file").
+  local id slug pre="" session_ref recorded_name
   id="$(pi_transcript_id "$session_id")"
   [ -n "$id" ] || ca_die "resume-cmd: session id '$session_id' is not a safe pi session reference" 1
   slug="$(pi_slug "$dest_path")"
   case "$session_id" in
-    /*) pre="$(printf '[ -f %q ] && __rw_pi=%q || ' "$session_id" "$session_id")" ;;
+    /*)
+      recorded_name="$(basename "$session_id")"
+      printf '%s' "$recorded_name" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$' || recorded_name=""
+      pre="$(printf 'if [ -f %q ]; then __rw_pi=%q; ' "$session_id" "$session_id")"
+      if [ -n "$recorded_name" ]; then
+        pre="${pre}elif [ -f \"\$HOME/.pi/agent/sessions/${slug}/${recorded_name}\" ]; then __rw_pi=\"\$HOME/.pi/agent/sessions/${slug}/${recorded_name}\"; "
+      fi
+      pre="${pre}else __rw_pi=\"\$(command ls \"\$HOME/.pi/agent/sessions/${slug}\"/*_${id}.jsonl 2>/dev/null | head -n1)\"; fi; "
+      ;;
+    *)
+      pre="__rw_pi=\"\$(command ls \"\$HOME/.pi/agent/sessions/${slug}\"/*_${id}.jsonl 2>/dev/null | head -n1)\"; "
+      ;;
   esac
-  pre="${pre}__rw_pi=\"\$(command ls \"\$HOME/.pi/agent/sessions/${slug}\"/*_${id}.jsonl 2>/dev/null | head -n1)\"; "
   session_ref="\"\${__rw_pi:-${id}}\""
   # pif, never bare pi (decision D13): the focus launcher carries the
   # profile, extensions (agent-state publisher, resurrect session record)
@@ -400,8 +450,44 @@ cmd_resume_cmd() {
   fi
 }
 
+# ---------------------------------------------------------------------------
+# enumerate
+#
+# Internal (P2 archive seed, not part of the handoff contract): one JSON
+# object per line for every session file under the sessions store
+# (~/.pi/agent/sessions/<slug>/*.jsonl), sorted bytewise by provider_path:
+#   {provider, session_id, provider_path, project_path, mtime, size}
+# session_id and project_path come from the session header (line 1: `id`,
+# `cwd`); a header without an id falls back to the id in the file name.
+# Read-only and local; pi's auth files are never opened.
+# ---------------------------------------------------------------------------
+cmd_enumerate() {
+  [ $# -eq 0 ] || ca_die "enumerate: takes no arguments" 1
+  ca_need_jq
+  local root file hid ms mtime size
+  root="$(pi_sessions_root_local)"
+  [ -d "$root" ] || exit 0
+  find "$root" -mindepth 2 -maxdepth 2 -type f -name '*.jsonl' 2>/dev/null | LC_ALL=C sort |
+    while IFS= read -r file; do
+      hid="$(pi_transcript_id "$file")"
+      ms="$(ca_stat_mtime_size "$file")" || continue
+      mtime="${ms% *}"
+      size="${ms#* }"
+      head -n 1 "$file" 2>/dev/null | jq -cnR --arg provider "$PROVIDER" --arg fid "$hid" \
+        --arg path "$file" --argjson mtime "$mtime" --argjson size "$size" \
+        '([inputs | fromjson? | objects][0]) as $h
+         | (if ($h.id? | type) == "string" and ($h.id | length) > 0 then $h.id else $fid end) as $sid
+         | select($sid != "")
+         | {provider: $provider, session_id: $sid, provider_path: $path,
+            project_path: (if ($h.cwd? | type) == "string" then $h.cwd else null end),
+            mtime: $mtime, size: $size}'
+    done
+}
+
+ca_log_call "$PROVIDER" "$cmd"
 case "$cmd" in
   detect) cmd_detect "$@" ;;
+  enumerate) cmd_enumerate "$@" ;;
   versions) cmd_versions "$@" ;;
   export) cmd_export "$@" ;;
   install) cmd_install "$@" ;;

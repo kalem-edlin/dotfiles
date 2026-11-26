@@ -94,6 +94,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import mirror_rules  # noqa: E402
 import mirror_store  # noqa: E402
 import mirror_transport  # noqa: E402
+import mirror_conv  # noqa: E402
 
 
 class _Self:
@@ -115,6 +116,10 @@ def _bind_siblings():
     mirror_store.rt = me
     mirror_transport.rt = me
     mirror_transport.ms = mirror_store
+    mirror_conv.rt = me
+    mirror_conv.ms = mirror_store
+    mirror_conv.mt = mirror_transport
+    mirror_conv.register()
 
 
 def jdump(obj):
@@ -2470,6 +2475,18 @@ def main(argv):
         return mirror_rules.cmd_eligibility(env, args)
     if cmd == "mirror-now":
         return mirror_rules.cmd_mirror_now(env, args)
+    if cmd == "archive-seed":
+        return mirror_conv.cmd_archive_seed(env, args)
+    if cmd == "archive-status":
+        return mirror_conv.cmd_archive_status(env, args)
+    if cmd == "archive-import":
+        return mirror_conv.cmd_archive_import(env, args)
+    if cmd == "snapshot-conversation":
+        return mirror_conv.cmd_snapshot_conversation(env, args)
+    if cmd == "conversation-meta":
+        return mirror_conv.cmd_conversation_meta(env, args)
+    if cmd == "materialize-conversation":
+        return mirror_conv.cmd_materialize_conversation(env, args)
     err("unknown command: %s" % cmd)
     sys.stderr.write(USAGE)
     return EX_USAGE
