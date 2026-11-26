@@ -29,7 +29,7 @@ full history for a first generation, otherwise incremental with the base
 generation's tips as prerequisites. It is absent when the base already holds
 every commit (nothing new to send). `git/state.json` holds the HEAD symbolic
 ref or detached sha, the branch, the ref list with shas, the gitlinks of the
-index, intent-to-add paths, the remote.* / branch.* config and the tracked
+index, intent-to-add paths, the remote.* / branch.* / submodule.* config and the tracked
 LFS pointer files. Tracked LFS pointer files travel as tracked files only.
 `git/staged.patch` is `git diff --cached --binary`, `git/unstaged.patch` is
 `git diff --binary`. `.git`, LFS object storage, excluded (mirror-ignore)
@@ -50,7 +50,9 @@ HEAD commit and symbolic ref, the index (`git ls-files -s`), the gitlinks and
 the ref list (heads, tags, remotes); and the manifest fingerprint. It is
 computed identically on the live source and on a reconstruction. A tracked
 file filtered through LFS whose working-tree content is not a pointer counts
-as its index blob (the pointer), since LFS content never travels.
+as its index blob (the pointer), since LFS content never travels. With
+gitlinks the fingerprint also holds, per gitlink, [path, module name, state,
+gitlink commit, unit fingerprint]; roots without gitlinks fingerprint as before.
 
 Capture runs on the thread's controller host: build a candidate in private
 staging, fingerprint the live tree before and after, abandon on a mismatch,
@@ -74,17 +76,40 @@ reconstruct(rec, payload_dir, objstore, dest, shared, preserve=())
 fingerprint_live(env, root_abs, rules=None), fingerprint_dir(dest, root_kind,
     manifest_fingerprint, skip=())
 
-Seam for W4 (nested submodules). A git unit is captured by
-`capture_git_unit(root_abs, unit_dir, gs, base_tips, ...)` and restored by
-`restore_git_unit(rec_gid, state, unit_dir, dest, store_git, shared, ...)`;
-today the only unit is the superproject at `git/`. W4 adds one unit per
-initialized gitlink under `submodules/<path>/`, fills `record.submodules`
-(`gitlink_entries` already lists every gitlink, all `uninitialized` with
-`checkout` telling whether the live checkout exists), extends the
-`semantic_fingerprint(..., units=...)` argument and calls the restore of each
-unit after the superproject's in `reconstruct`. Gitlink index entries are
-already restored from `state.json["gitlinks"]` and every diff runs with
-`--ignore-submodules=all`.
+Nested submodules (D11, W4). Every initialized gitlink checkout, recursively,
+is one more portable unit with the same parts as the superproject, stored at
+`submodules/<superproject-relative path>/.git/` of the payload (`.git` is the
+one path component git can never create, so a unit directory cannot collide
+with a nested unit's path):
+
+    submodules/<path>/.git/git/{bundle,state.json,staged.patch,unstaged.patch,
+                               untracked.list}
+    submodules/<path>/.git/tree.json     (entries refer to the shared objects/)
+
+`record.submodules` lists every gitlink at every depth, parents first:
+`{path, name, parent, state, gitlink, head, fingerprint}`. `path` is
+superproject-relative, `name` the module name from the parent's `.gitmodules`
+(the destination keeps its git directory at `<parent git dir>/modules/<name>`),
+`parent` the superproject-relative path of the containing unit (null for the
+superproject), `gitlink` the commit recorded in the parent's index, `head` the
+unit's own HEAD (it differs from `gitlink` while the submodule has commits the
+superproject does not record yet; that drift is carried, not refused) and
+`fingerprint` the unit's own semantic fingerprint. An uninitialized checkout is
+gitlink-only: state `uninitialized`, `head` and `fingerprint` null. A unit's
+fingerprint covers its own files, git state and, recursively, its children's
+fingerprints, so the superproject fingerprint covers every unit.
+
+The object store holds each module's git objects in its own bare repository,
+`object-store/modules/<quoted superproject-relative path>/`, next to the shared
+content-addressed `files/`. Manifest rules are matched with superproject-
+relative paths (`mirror_rules.scan(..., prefix=)`), and `excluded_present`
+carries superproject-relative paths. Validation reconstructs every unit under
+the superproject's `.git/modules/<name>` (nested: `.git/modules/<a>/modules/
+<b>`), writes the checkout's `.git` file and `core.worktree`, checks out the
+recorded commit and applies patches and files, with no network and without
+`git submodule update` or `init`; it then checks that each unit's reconstructed
+HEAD and the parent's index gitlink equal the record and that every unit
+fingerprint matches (PromotionError otherwise).
 
 CLI (dispatched from rwthreads.py main): snapshot-source, materialize-source,
 source-status, record-source-error.
@@ -101,6 +126,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import urllib.parse
 from typing import Any
 
 rt: Any = None  # injected by rwthreads.py
@@ -379,17 +405,198 @@ def semantic_fingerprint(view, manifest_fp, units=None):
     return hashlib.sha256(canon.encode("ascii")).hexdigest()
 
 
+# ---------------------------------------------------------------------------
+# units: the superproject and every initialized submodule checkout
+# ---------------------------------------------------------------------------
+
+MAX_UNIT_DEPTH = 8
+
+
+def unit_base(payload_dir, path):
+    """Directory of a unit's payload parts (`git/`, `tree.json`): the payload
+    itself for the superproject (path ""), else submodules/<path>/.git."""
+    if not path:
+        return payload_dir
+    return os.path.join(payload_dir, "submodules", path, ".git")
+
+
+def module_key(path):
+    """Directory name of a unit's bare repository in the object store."""
+    k = urllib.parse.quote(path, safe="")
+    if len(k) > 180:
+        k = "h-" + hashlib.sha256(path.encode("utf-8", "surrogateescape")).hexdigest()
+    return k
+
+
+def _join(prefix, rel):
+    return prefix + "/" + rel if prefix else rel
+
+
+def _gitlinks(abs_):
+    out = git_ok(["ls-files", "-s", "-z", "--full-name"], "ls-files", cwd=abs_)
+    links = []
+    for rec in _split_nul(out):
+        meta, _t, path = rec.partition(b"\t")
+        mode, sha, stage = meta.decode("ascii").split(" ")
+        if mode == "160000" and int(stage) == 0:
+            links.append({"path": _fs(path), "sha": sha})
+    links.sort(key=lambda g: _bkey(g["path"]))
+    return links
+
+
+def _module_names(abs_):
+    """{gitlink path: module name} from the unit's own `.gitmodules`."""
+    if not os.path.isfile(os.path.join(abs_, ".gitmodules")):
+        return {}
+    rc, out, _e = git(["config", "-f", ".gitmodules", "-z", "--get-regexp", r"^submodule\..*\.path$"], cwd=abs_)
+    names = {}
+    if rc == 0:
+        for rec in _split_nul(out):
+            k, _n, v = rec.partition(b"\n")
+            key = k.decode("utf-8", "surrogateescape")
+            names[v.decode("utf-8", "surrogateescape")] = key[len("submodule."):-len(".path")]
+    return names
+
+
+def _is_checkout(abs_):
+    """True for an initialized submodule checkout (its own repository whose
+    top level is this directory); False when the directory has no `.git`."""
+    if not os.path.lexists(os.path.join(abs_, ".git")):
+        return False
+    rc, out, _e = git(["rev-parse", "--show-toplevel"], cwd=abs_)
+    top = os.path.realpath(out.decode("utf-8", "surrogateescape").strip()) if rc == 0 else None
+    if top != os.path.realpath(abs_):
+        raise BuildError("submodule checkout %s is not a usable repository" % abs_)
+    return True
+
+
+class Unit:
+    """One git unit of a live source: the superproject (path "") or an
+    initialized submodule checkout."""
+
+    def __init__(self, path, abs_, name, parent, sc):
+        self.path = path
+        self.abs = abs_
+        self.name = name
+        self.parent = parent
+        self.sc = sc
+        self.view = None
+        self.links = []  # {path (unit-relative), sha, name, child: Unit | None}
+        self.fp = None
+
+
+def scan_tree(env, abs_, rules, path="", name="", parent=None, sc=None, depth=0):
+    """Scan a unit and, recursively, every initialized gitlink checkout. The
+    mirror rules are matched with superproject-relative paths."""
+    if depth > MAX_UNIT_DEPTH:
+        raise BuildError("submodules nested deeper than %d" % MAX_UNIT_DEPTH)
+    if sc is None:
+        sc = mr.scan(env, abs_, rules, prefix=path or None)
+    u = Unit(path, abs_, name, parent, sc)
+    if sc.root_kind != "git":
+        return u
+    names = None
+    for g in _gitlinks(abs_):
+        if names is None:
+            names = _module_names(abs_)
+        full = _join(path, g["path"])
+        nm = names.get(g["path"], g["path"])
+        if not _safe_rel(nm):
+            raise BuildError("submodule %s: unsafe module name" % full)
+        cabs = os.path.join(abs_, g["path"])
+        child = None
+        if _is_checkout(cabs):
+            child = scan_tree(env, cabs, rules, full, nm, path, depth=depth + 1)
+        u.links.append({"path": g["path"], "sha": g["sha"], "name": nm, "child": child})
+    return u
+
+
+def walk_units(u):
+    """The unit and every descendant, parents first, links in path order."""
+    yield u
+    for lk in u.links:
+        if lk["child"] is not None:
+            yield from walk_units(lk["child"])
+
+
+def _summary(links):
+    """[path, name, state, gitlink, fingerprint] per gitlink: the part of a
+    unit's fingerprint that covers its submodules."""
+    return [[lk["path"], lk["name"], "initialized" if lk["child"] is not None else "uninitialized",
+             lk["sha"], lk["child"].fp if lk["child"] is not None else None] for lk in links]
+
+
+def hash_tree(u, manifest_fp):
+    """Read every unit's live files and git state and fingerprint bottom-up.
+    Raises Mutated when a unit's gitlinks changed since scan_tree."""
+    u.view = live_view(u.abs, u.sc)
+    if u.view.gs is not None:
+        now = sorted([g["path"], g["sha"]] for g in u.view.gs["gitlinks"])
+        if now != sorted([lk["path"], lk["sha"]] for lk in u.links):
+            raise Mutated("gitlinks of %s changed" % (u.path or "."))
+    for lk in u.links:
+        if lk["child"] is not None:
+            hash_tree(lk["child"], manifest_fp)
+    u.fp = semantic_fingerprint(u.view, manifest_fp, _summary(u.links) or None)
+
+
+def unit_entries(u):
+    """The record's `submodules` list for the tree below `u`."""
+    out = []
+    for lk in u.links:
+        c = lk["child"]
+        full = _join(u.path, lk["path"])
+        out.append({"path": full, "name": lk["name"], "parent": u.path or None,
+                    "state": "initialized" if c is not None else "uninitialized",
+                    "gitlink": lk["sha"], "head": c.view.gs["head"] if c is not None else None,
+                    "fingerprint": c.fp if c is not None else None})
+        if c is not None:
+            out.extend(unit_entries(c))
+    return out
+
+
 def fingerprint_live(env, root_abs, rules=None):
     root_abs = os.path.realpath(root_abs)
     rules = rules or mr.resolve_rules(env, root_abs)
-    sc = mr.scan(env, root_abs, rules)
-    return semantic_fingerprint(live_view(root_abs, sc), rules.manifest_fingerprint)
+    ut = scan_tree(env, root_abs, rules)
+    hash_tree(ut, rules.manifest_fingerprint)
+    return ut.fp
 
 
-def fingerprint_dir(dest, root_kind, manifest_fp, skip=()):
+def _fp_dir(dest, root_kind, manifest_fp, skip, meta, prefix, unit_fps):
+    if prefix and not os.path.lexists(os.path.join(dest, ".git")):
+        raise Mutated("submodule %s has no .git" % prefix)
     gs = read_git_state(dest) if root_kind == "git" else None
-    entries, _sizes = hash_entries(dest, _walk_files(dest, skip))
-    return semantic_fingerprint(View(entries, _sizes, gs), manifest_fp)
+    own = []
+    for sk in skip:
+        if not prefix:
+            own.append(sk)
+        elif sk.startswith(prefix + "/"):
+            own.append(sk[len(prefix) + 1:])
+    links = sorted(gs["gitlinks"], key=lambda g: _bkey(g["path"])) if gs is not None else []
+    entries, sizes = hash_entries(dest, _walk_files(dest, own + [g["path"] for g in links]))
+    summary = []
+    for g in links:
+        full = _join(prefix, g["path"])
+        m = meta.get(full) or {}
+        if m.get("state") == "initialized":
+            cfp = _fp_dir(os.path.join(dest, g["path"]), "git", manifest_fp, skip, meta, full, unit_fps)
+            summary.append([g["path"], m.get("name"), "initialized", g["sha"], cfp])
+        else:
+            summary.append([g["path"], m.get("name"), "uninitialized", g["sha"], None])
+    fp = semantic_fingerprint(View(entries, sizes, gs), manifest_fp, summary or None)
+    if unit_fps is not None:
+        unit_fps[prefix] = fp
+    return fp
+
+
+def fingerprint_dir(dest, root_kind, manifest_fp, skip=(), submodules=None, unit_fps=None):
+    """The semantic fingerprint of a reconstruction. `submodules` is the
+    record's list (needed to descend into initialized units); `unit_fps`, a
+    dict, receives {superproject-relative path: unit fingerprint} ("" is the
+    superproject)."""
+    meta = {e["path"]: e for e in (submodules or [])}
+    return _fp_dir(dest, root_kind, manifest_fp, list(skip), meta, "", unit_fps)
 
 
 # ---------------------------------------------------------------------------
@@ -402,20 +609,39 @@ def store_paths(env, rid):
     return {"base": base, "git": os.path.join(base, "git"), "files": os.path.join(base, "files")}
 
 
+def _init_store_repo(path):
+    if os.path.isdir(os.path.join(path, "objects")):
+        return
+    rt.private_dir(path)
+    rc, _o, err = git(["init", "--bare", "-q", path], isolated=True)
+    if rc != 0:
+        raise ms.PromotionError("store_init_failed", err.decode("utf-8", "replace")[:200])
+    git(["config", "gc.auto", "0"], git_dir=path, isolated=True)
+    git(["config", "core.logAllRefUpdates", "false"], git_dir=path, isolated=True)
+    _make_private(path)
+
+
 def ensure_store(env, rid, git_repo=True):
     sp = store_paths(env, rid)
     rt.private_dir(env.mirror_root_dir(rid))
     rt.private_dir(sp["base"])
     rt.private_dir(sp["files"])
-    if git_repo and not os.path.isdir(os.path.join(sp["git"], "objects")):
-        rt.private_dir(sp["git"])
-        rc, _o, err = git(["init", "--bare", "-q", sp["git"]], isolated=True)
-        if rc != 0:
-            raise ms.PromotionError("store_init_failed", err.decode("utf-8", "replace")[:200])
-        git(["config", "gc.auto", "0"], git_dir=sp["git"], isolated=True)
-        git(["config", "core.logAllRefUpdates", "false"], git_dir=sp["git"], isolated=True)
-        _make_private(sp["git"])
+    if git_repo:
+        _init_store_repo(sp["git"])
     return sp
+
+
+def module_store_dir(objstore_base, path):
+    """The bare repository of the submodule at superproject-relative `path`."""
+    return os.path.join(objstore_base, "modules", module_key(path))
+
+
+def ensure_module_store(env, rid, path):
+    sp = ensure_store(env, rid, git_repo=False)
+    rt.private_dir(os.path.join(sp["base"], "modules"))
+    repo = module_store_dir(sp["base"], path)
+    _init_store_repo(repo)
+    return repo
 
 
 def _link_or_copy(src, dst):
@@ -454,7 +680,7 @@ def _read_tree(payload_dir):
 
 
 _REFNAME_RE = re.compile(r"^refs/[^\s\x00-\x1f\x7f~^:?*\[\\]+$")
-_CONFIG_KEY_RE = re.compile(r"^(?:remote|branch)\.[^\s=\x00-\x1f]+$")
+_CONFIG_KEY_RE = re.compile(r"^(?:remote|branch|submodule)\.[^\s=\x00-\x1f]+$")
 
 
 def _state_problem(s):
@@ -523,19 +749,44 @@ def _git_unit_refs(state):
     return out
 
 
-def restore_git_unit(gid, state, unit_dir, dest, store_git, shared):
+def _attach_gitdir(dest, gitdir):
+    """A submodule checkout the way `git submodule` leaves it: the git
+    directory under the parent's `.git/modules/<name>`, `core.worktree` back to
+    the checkout and a `.git` file pointing at the git directory (relative
+    paths, so the tree can be moved)."""
+    if os.path.lexists(gitdir):
+        raise ms.PromotionError("unsafe_tree", "module git directory exists: %s" % gitdir)
+    dotgit = os.path.join(dest, ".git")
+    if os.path.lexists(dotgit):
+        raise ms.PromotionError("unsafe_tree", "%s already has a .git" % dest)
+    os.makedirs(os.path.dirname(gitdir), exist_ok=True)
+    os.makedirs(dest, exist_ok=True)
+    git_ok(["init", "--bare", "-q", gitdir], "init module", cwd=dest, isolated=True)
+    git_ok(["config", "core.bare", "false"], "config core.bare", git_dir=gitdir, isolated=True)
+    git_ok(["config", "core.worktree", os.path.relpath(dest, gitdir)], "config core.worktree",
+           git_dir=gitdir, isolated=True)
+    with open(dotgit, "w") as f:
+        f.write("gitdir: %s\n" % os.path.relpath(gitdir, dest))
+
+
+def restore_git_unit(gid, state, unit_dir, dest, store_git, shared, gitdir=None):
     """Rebuild one git unit's repository, index and working tree at `dest`
-    from `unit_dir` (git/ of the payload) and the object store. No network,
-    no LFS, no submodule update."""
+    from `unit_dir` (git/ of the payload) and the object store. `gitdir`
+    places a submodule's git directory (`<parent>/.git/modules/<name>`) and
+    links the checkout to it. No network, no LFS, no submodule update."""
     def g(args, **kw):
         return git_ok(args, " ".join(args[:2]), cwd=dest, isolated=True, **kw)
 
-    g(["init", "-q"])
+    gd = gitdir or os.path.join(dest, ".git")
+    if gitdir:
+        _attach_gitdir(dest, gitdir)
+    else:
+        g(["init", "-q"])
     head = state["head"]
     pairs = _git_unit_refs(state)
     if pairs:
         if shared:
-            alt = os.path.join(dest, ".git", "objects", "info")
+            alt = os.path.join(gd, "objects", "info")
             os.makedirs(alt, exist_ok=True)
             with open(os.path.join(alt, "alternates"), "w") as f:
                 f.write(os.path.join(store_git, "objects") + "\n")
@@ -555,7 +806,7 @@ def restore_git_unit(gid, state, unit_dir, dest, store_git, shared):
         if rc == 0 and out.strip():
             g(["update-ref", "--stdin"], stdin=out)
         with contextlib.suppress(OSError):
-            os.unlink(os.path.join(dest, ".git", "FETCH_HEAD"))
+            os.unlink(os.path.join(gd, "FETCH_HEAD"))
     if head.get("commit"):
         g(["read-tree", "HEAD"])
         g(["checkout-index", "-a", "-f", "-q", "-u"])
@@ -631,9 +882,109 @@ def write_tree(tree, files_dir, dest):
             os.chmod(full, int(e["mode"], 8))
 
 
+def _units_problem(rec):
+    """A string naming what is wrong with an untrusted record's `submodules`
+    list (the unit tree and every value that later reaches a path or a git
+    argument), or None."""
+    entries = rec.get("submodules") or []
+    if rec.get("root_kind") != "git":
+        return "submodules on a plain root" if entries else None
+    seen = {}
+    for e in entries:
+        if not isinstance(e, dict):
+            return "entry"
+        path, name, parent = e.get("path"), e.get("name"), e.get("parent")
+        if not (_safe_rel(path) and _safe_rel(name)):
+            return "path or name"
+        if path in seen:
+            return "duplicate path"
+        if parent is not None:
+            p = seen.get(parent)
+            if p is None or p["state"] != "initialized" or not path.startswith(parent + "/"):
+                return "parent of %s" % path
+        gl, head, fp = e.get("gitlink"), e.get("head"), e.get("fingerprint")
+        if not (isinstance(gl, str) and HEXOID.match(gl)):
+            return "gitlink of %s" % path
+        if e.get("state") == "initialized":
+            if not (head is None or (isinstance(head, str) and HEXOID.match(head))):
+                return "head of %s" % path
+            if not (isinstance(fp, str) and HEX64.match(fp)):
+                return "fingerprint of %s" % path
+        elif e.get("state") == "uninitialized":
+            if head is not None or fp is not None:
+                return "uninitialized %s carries state" % path
+        else:
+            return "state of %s" % path
+        seen[path] = e
+    return None
+
+
+def _check_unit_names(rec, payload_names):
+    """Every `submodules/` payload file belongs to an initialized unit."""
+    inits = {e["path"] for e in rec.get("submodules") or [] if e["state"] == "initialized"}
+    for name in payload_names:
+        if not name.startswith("submodules/"):
+            continue
+        rest = name[len("submodules/"):]
+        i = rest.find("/.git/")
+        if i < 0 or rest[:i] not in inits:
+            raise ms.PromotionError("bad_payload", "payload file outside any unit: %s" % name)
+
+
+def _ensure_active(parent_dest, name):
+    """Make `git submodule status` see the checkout as initialized without
+    `git submodule init`: keep the source's `submodule.<name>.url/active`
+    (restored with the unit's config) and add `active` only if neither came."""
+    key = "submodule.%s." % name
+    have = [git(["config", "--get", key + k], cwd=parent_dest, isolated=True)[0] == 0
+            for k in ("url", "active")]
+    if not any(have):
+        git_ok(["config", key + "active", "true"], "config submodule active", cwd=parent_dest, isolated=True)
+
+
+def _restore_units(rec, payload_dir, objstore, dest, shared, root_state):
+    """Reconstruct every initialized unit below `dest`, parents first."""
+    entries = rec.get("submodules") or []
+    gid = rec["generation_id"]
+    files_dir = os.path.join(objstore, "files")
+
+    def recurse(parent, parent_dest, parent_state, parent_gitdir):
+        want = {g["path"]: g["sha"] for g in parent_state.get("gitlinks") or []}
+        mine = [e for e in entries if (e.get("parent") or "") == parent]
+        got = {(e["path"][len(parent) + 1:] if parent else e["path"]): e for e in mine}
+        if set(got) != set(want):
+            raise ms.PromotionError("bad_payload", "submodule entries differ from the gitlinks of %s"
+                                    % (parent or "the superproject"))
+        for rel in sorted(got, key=_bkey):
+            e = got[rel]
+            if want[rel] != e["gitlink"]:
+                raise ms.PromotionError("gitlink_mismatch", "%s: index %s, record %s"
+                                        % (e["path"], want[rel], e["gitlink"]))
+            _ensure_parent(parent_dest, rel)
+            wt = os.path.join(parent_dest, rel)
+            os.makedirs(wt, exist_ok=True)
+            if e["state"] != "initialized":
+                continue
+            base = unit_base(payload_dir, e["path"])
+            ustate = _read_state(base)
+            utree = _read_tree(base)
+            gitdir = os.path.join(parent_gitdir, "modules", e["name"])
+            restore_git_unit(gid, ustate, os.path.join(base, "git"), wt,
+                             module_store_dir(objstore, e["path"]), shared, gitdir=gitdir)
+            write_tree(utree, files_dir, wt)
+            _ensure_active(parent_dest, e["name"])
+            recurse(e["path"], wt, ustate, gitdir)
+
+    recurse("", dest, root_state, os.path.join(dest, ".git"))
+
+
 def reconstruct(rec, payload_dir, objstore, dest, shared):
-    """Rebuild the generation's materialized tree at `dest`."""
+    """Rebuild the generation's materialized tree at `dest`: the
+    superproject, then every initialized submodule unit."""
     os.makedirs(dest, exist_ok=True)
+    problem = _units_problem(rec)
+    if problem:
+        raise ms.PromotionError("bad_record", "submodules: " + problem)
     tree = _read_tree(payload_dir)
     state = None
     if rec["root_kind"] == "git":
@@ -641,6 +992,8 @@ def reconstruct(rec, payload_dir, objstore, dest, shared):
         restore_git_unit(rec["generation_id"], state, os.path.join(payload_dir, "git"),
                          dest, os.path.join(objstore, "git"), shared)
     write_tree(tree, os.path.join(objstore, "files"), dest)
+    if state is not None:
+        _restore_units(rec, payload_dir, objstore, dest, shared, state)
     return tree, state
 
 
@@ -666,11 +1019,12 @@ def _import_objects(env, rec, staging, sp, tree):
         _link_or_copy(src, dst)
 
 
-def _import_git(env, rec, staging, sp, state):
-    gid = rec["generation_id"]
-    bundle = os.path.join(staging, "git", "bundle")
+def _import_git(gid, base, git_dir, state):
+    """Unbundle one unit's `git/bundle` into its bare store repository and
+    keep its refs reachable under refs/gen/<gid>/."""
+    bundle = os.path.join(base, "git", "bundle")
     if os.path.exists(bundle):
-        rc, _o, err = git(["bundle", "unbundle", bundle], git_dir=sp["git"], isolated=True)
+        rc, _o, err = git(["bundle", "unbundle", bundle], git_dir=git_dir, isolated=True)
         if rc != 0:
             text = err.decode("utf-8", "replace")
             reason = "missing_base" if ("prerequisite" in text or "lacks" in text) else "bad_bundle"
@@ -678,47 +1032,98 @@ def _import_git(env, rec, staging, sp, state):
     pairs = _git_unit_refs(state)
     shas = sorted({s for _n, s in pairs})
     if shas:
-        rc, out, _e = git(["cat-file", "--batch-check"], git_dir=sp["git"], isolated=True,
+        rc, out, _e = git(["cat-file", "--batch-check"], git_dir=git_dir, isolated=True,
                           stdin="".join(s + "\n" for s in shas).encode("ascii"))
         for line in out.decode("ascii", "replace").splitlines():
             if line.endswith(" missing"):
                 raise ms.PromotionError("missing_base", "commit " + line.split(" ")[0])
         lines = "".join("update %s %s\n" % (_gref(gid, n), s) for n, s in pairs)
-        rc, _o, err = git(["update-ref", "--stdin"], git_dir=sp["git"], isolated=True,
+        rc, _o, err = git(["update-ref", "--stdin"], git_dir=git_dir, isolated=True,
                           stdin=lines.encode("utf-8", "surrogateescape"))
         if rc != 0:
             raise ms.PromotionError("store_ref_failed", err.decode("utf-8", "replace")[:200])
-    _make_private(sp["git"])
+    _make_private(git_dir)
+
+
+def _check_untracked(base, tree):
+    ulist = os.path.join(base, "git", "untracked.list")
+    if os.path.exists(ulist):
+        with open(ulist, "rb") as f:
+            listed = {_fs(p) for p in _split_nul(f.read())}
+        if not listed <= {e["path"] for e in tree["entries"]}:
+            raise ms.PromotionError("bad_payload", "untracked.list names files outside tree.json")
+
+
+def _verify_units(dest, entries, unit_fps):
+    """After reconstruction: the parent's index gitlink and each unit's HEAD
+    equal the record, and every initialized unit fingerprint matches."""
+    for e in entries:
+        parent = e.get("parent") or ""
+        pdir = os.path.join(dest, parent) if parent else dest
+        rel = e["path"][len(parent) + 1:] if parent else e["path"]
+        rc, out, _e = git(["ls-files", "-s", "--", rel], cwd=pdir, isolated=True)
+        line = out.decode("utf-8", "surrogateescape").split("\t")[0].split(" ") if rc == 0 and out else []
+        if not (len(line) == 3 and line[0] == "160000" and line[1] == e["gitlink"]):
+            raise ms.PromotionError("gitlink_mismatch", "%s: reconstructed index gitlink differs from the record"
+                                    % e["path"])
+        if e["state"] != "initialized":
+            continue
+        udir = os.path.join(dest, e["path"])
+        if not os.path.lexists(os.path.join(udir, ".git")):
+            raise ms.PromotionError("reconstruct_failed", "%s was not reconstructed" % e["path"])
+        rc, out, _e = git(["rev-parse", "-q", "--verify", "HEAD^{commit}"], cwd=udir, isolated=True)
+        head = out.decode("ascii", "replace").strip() if rc == 0 else None
+        if head != e.get("head"):
+            raise ms.PromotionError("gitlink_mismatch", "%s: reconstructed HEAD differs from the record"
+                                    % e["path"])
+        if unit_fps.get(e["path"]) != e["fingerprint"]:
+            raise ms.PromotionError("fingerprint_mismatch", "unit %s differs from the source" % e["path"])
 
 
 def validate_root(env, staging):
     """Import the payload into the object store, reconstruct the exact state
-    in a disposable directory and compare the semantic fingerprint."""
+    (superproject and every submodule unit) in a disposable directory and
+    compare the semantic fingerprints."""
     rec = _read_json(os.path.join(staging, ms.RECORD_NAME))
     if rec is None or rec.get("schema") != rt.SOURCE_GEN_SCHEMA or rt.validate_generation_record(rec):
         raise ms.PromotionError("bad_record")
+    problem = _units_problem(rec)
+    if problem:
+        raise ms.PromotionError("bad_record", "submodules: " + problem)
+    _check_unit_names(rec, rec.get("payload") or {})
     rid = rec["root_id"]
+    gid = rec["generation_id"]
     sp = ensure_store(env, rid, git_repo=rec["root_kind"] == "git")
     tree = _read_tree(staging)
     state = None
+    units = []  # (entry, base, tree, state)
     if rec["root_kind"] == "git":
         state = _read_state(staging)
-        ulist = os.path.join(staging, "git", "untracked.list")
-        if os.path.exists(ulist):
-            with open(ulist, "rb") as f:
-                listed = {_fs(p) for p in _split_nul(f.read())}
-            if not listed <= {e["path"] for e in tree["entries"]}:
-                raise ms.PromotionError("bad_payload", "untracked.list names files outside tree.json")
+        _check_untracked(staging, tree)
+        for e in rec["submodules"]:
+            if e["state"] == "initialized":
+                base = unit_base(staging, e["path"])
+                utree, ustate = _read_tree(base), _read_state(base)
+                _check_untracked(base, utree)
+                units.append((e, base, utree, ustate))
     _import_objects(env, rec, staging, sp, tree)
+    for _e, _b, utree, _s in units:
+        _import_objects(env, rec, staging, sp, utree)
     if state is not None:
-        _import_git(env, rec, staging, sp, state)
+        _import_git(gid, staging, sp["git"], state)
+        for e, base, _t, ustate in units:
+            _import_git(gid, base, ensure_module_store(env, rid, e["path"]), ustate)
     _make_private(sp["files"])
     disp = ms.new_staging(env, "root", "val-" + rid)
     try:
         dest = os.path.join(disp, "tree")
         try:
             reconstruct(rec, staging, sp["base"], dest, shared=True)
-            fp = fingerprint_dir(dest, rec["root_kind"], rec["manifest_fingerprint"])
+            unit_fps = {}
+            fp = fingerprint_dir(dest, rec["root_kind"], rec["manifest_fingerprint"],
+                                 submodules=rec["submodules"], unit_fps=unit_fps)
+            if state is not None:
+                _verify_units(dest, rec["submodules"], unit_fps)
         except BuildError as e:
             raise ms.PromotionError("reconstruct_failed", str(e))
         except Mutated as e:
@@ -744,54 +1149,85 @@ def _existing_commits(git_dir, cwd, shas):
     return ok
 
 
+def _pack_git_unit(gen_base, out_base, store_git, gid, state, base_tips):
+    """Copy one unit's state and patches and bundle what a puller holding
+    `base_tips` lacks, from the unit's store repository."""
+    os.makedirs(os.path.join(out_base, "git"), mode=0o700, exist_ok=True)
+    for name in ("state.json", "staged.patch", "unstaged.patch", "untracked.list"):
+        src = os.path.join(gen_base, "git", name)
+        if os.path.exists(src):
+            shutil.copyfile(src, os.path.join(out_base, "git", name))
+    names = [_gref(gid, n) for n, _s in _git_unit_refs(state)]
+    prereq = _existing_commits(store_git, None, base_tips)
+    if names:
+        args = ["bundle", "create", os.path.join(out_base, "git", "bundle")] + names + ["^" + s for s in prereq]
+        rc, _o, err = git(args, git_dir=store_git, isolated=True)
+        if rc != 0 and b"empty bundle" not in err.lower():
+            raise ms.PromotionError("pack_failed", err.decode("utf-8", "replace")[:200])
+
+
+def _mkdirs_private(path):
+    parts = []
+    cur = path
+    while not os.path.isdir(cur):
+        parts.append(cur)
+        cur = os.path.dirname(cur)
+    for p in reversed(parts):
+        os.mkdir(p, 0o700)
+
+
 def pack_root(env, key, gen_dir, have):
     """A self-contained payload for a host that holds generation `have` (or
-    nothing): a bundle with `have`'s tips as prerequisites when `have` is
-    known here, and every content object `have` did not reference."""
+    nothing): per unit (superproject and every initialized submodule) a
+    bundle with `have`'s tips as prerequisites when `have` is known here, and
+    every content object `have` did not reference."""
     rec = _read_json(os.path.join(gen_dir, ms.RECORD_NAME))
     if rec is None:
         raise ms.PromotionError("bad_record")
+    problem = _units_problem(rec)
+    if problem:
+        raise ms.PromotionError("bad_record", "submodules: " + problem)
     gid = rec["generation_id"]
     sp = store_paths(env, key)
-    tree = _read_tree(gen_dir)
-    base_shas, base_tips = set(), []
+    paths = [""] + [e["path"] for e in rec["submodules"] if e["state"] == "initialized"]
+    if rec["root_kind"] != "git":
+        paths = [""]
+    trees = {p: _read_tree(unit_base(gen_dir, p)) for p in paths}
+    base_shas, base_tips = set(), {}
     if have and have != gid and rt.GID_RE.match(have):
         hdir = ms.generation_dir(env, "root", key, have)
         try:
-            htree = _read_tree(hdir)
-            base_shas = {e["sha256"] for e in htree["entries"] if e["type"] == "file"}
-            if rec["root_kind"] == "git":
-                base_tips = _read_state(hdir).get("tips") or []
-        except ms.PromotionError:
-            base_shas, base_tips = set(), []
+            hrec = _read_json(os.path.join(hdir, ms.RECORD_NAME)) or {}
+            hpaths = [""] + [e["path"] for e in hrec.get("submodules") or [] if e.get("state") == "initialized"]
+            for p in hpaths:
+                htree = _read_tree(unit_base(hdir, p))
+                base_shas |= {e["sha256"] for e in htree["entries"] if e["type"] == "file"}
+                if rec["root_kind"] == "git":
+                    base_tips[p] = _read_state(unit_base(hdir, p)).get("tips") or []
+        except (ms.PromotionError, KeyError, TypeError):
+            base_shas, base_tips = set(), {}
     out = ms.new_staging(env, "root", key)
     try:
-        for name in ("tree.json",):
-            shutil.copyfile(os.path.join(gen_dir, name), os.path.join(out, name))
-        if rec["root_kind"] == "git":
-            os.mkdir(os.path.join(out, "git"), 0o700)
-            for name in ("state.json", "staged.patch", "unstaged.patch", "untracked.list"):
-                src = os.path.join(gen_dir, "git", name)
-                if os.path.exists(src):
-                    shutil.copyfile(src, os.path.join(out, "git", name))
-            state = _read_state(gen_dir)
-            names = [_gref(gid, n) for n, _s in _git_unit_refs(state)]
-            prereq = _existing_commits(sp["git"], None, base_tips)
-            if names:
-                args = ["bundle", "create", os.path.join(out, "git", "bundle")] + names + ["^" + s for s in prereq]
-                rc, _o, err = git(args, git_dir=sp["git"], isolated=True)
-                if rc != 0 and b"empty bundle" not in err.lower():
-                    raise ms.PromotionError("pack_failed", err.decode("utf-8", "replace")[:200])
+        for p in paths:
+            ob = unit_base(out, p)
+            if p:
+                _mkdirs_private(ob)
+            shutil.copyfile(os.path.join(unit_base(gen_dir, p), "tree.json"), os.path.join(ob, "tree.json"))
+            if rec["root_kind"] == "git":
+                store_git = sp["git"] if not p else module_store_dir(sp["base"], p)
+                _pack_git_unit(unit_base(gen_dir, p), ob, store_git, gid,
+                               _read_state(unit_base(gen_dir, p)), base_tips.get(p, []))
         os.mkdir(os.path.join(out, "objects"), 0o700)
-        for e in tree["entries"]:
-            if e["type"] != "file" or e["sha256"] in base_shas:
-                continue
-            dst = os.path.join(out, "objects", e["sha256"])
-            if not os.path.lexists(dst):
-                src = os.path.join(sp["files"], e["sha256"])
-                if not os.path.isfile(src):
-                    raise ms.PromotionError("pack_failed", "object %s missing" % e["sha256"])
-                _link_or_copy(src, dst)
+        for p in paths:
+            for e in trees[p]["entries"]:
+                if e["type"] != "file" or e["sha256"] in base_shas:
+                    continue
+                dst = os.path.join(out, "objects", e["sha256"])
+                if not os.path.lexists(dst):
+                    src = os.path.join(sp["files"], e["sha256"])
+                    if not os.path.isfile(src):
+                        raise ms.PromotionError("pack_failed", "object %s missing" % e["sha256"])
+                    _link_or_copy(src, dst)
         rec2 = dict(rec)
         rec2["payload"] = ms.hash_payload(out)
         ms.write_record(out, rec2)
@@ -837,15 +1273,6 @@ def _copy_object(src, dst, want_sha):
         raise Mutated("content changed during capture")
 
 
-def gitlink_entries(root_abs, gs):
-    """Record entries for the index's gitlinks. W3 carries the gitlink only:
-    state is `uninitialized` and fingerprint null until W4 adds nested
-    units; `checkout` says whether the live checkout exists."""
-    return [{"path": g["path"], "state": "uninitialized", "gitlink": g["sha"], "fingerprint": None,
-             "checkout": os.path.exists(os.path.join(root_abs, g["path"], ".git"))}
-            for g in sorted(gs["gitlinks"], key=lambda x: _bkey(x["path"]))]
-
-
 _DIFF_ARGS = ["--binary", "--full-index", "--no-renames", "--no-textconv", "--no-ext-diff",
               "--no-color", "--ignore-submodules=all", "--src-prefix=a/", "--dst-prefix=b/"]
 
@@ -865,7 +1292,7 @@ def capture_git_unit(root_abs, unit_dir, gs, sc, base_tips):
     _write_bytes(os.path.join(unit_dir, "untracked.list"),
                  b"".join(os.fsencode(p) + b"\0" for p in sc.untracked))
     cfg = []
-    rc, out, _e = git(["config", "--local", "-z", "--get-regexp", r"^(remote|branch)\."], cwd=root_abs)
+    rc, out, _e = git(["config", "--local", "-z", "--get-regexp", r"^(remote|branch|submodule)\."], cwd=root_abs)
     if rc == 0:
         for rec in _split_nul(out):
             k, _n, v = rec.partition(b"\n")
@@ -891,24 +1318,31 @@ def capture_git_unit(root_abs, unit_dir, gs, sc, base_tips):
     return state
 
 
-def _build(root_abs, sc, view, staging, have, base_tips):
-    tree_paths = set(sc.untracked) | set(sc.included_ignored)
-    tree_entries = [e for e in view.entries if e["path"] in tree_paths]
-    tree_entries.sort(key=lambda e: _bkey(e["path"]))
+def _build(ut, staging, have, base_tips, unit_tips):
+    """Write every unit of the live tree `ut` into `staging`: the shared
+    content objects once, then per unit its git parts and tree.json."""
     objdir = os.path.join(staging, "objects")
     os.mkdir(objdir, 0o700)
     sent = set()
-    for e in tree_entries:
-        if e["type"] != "file":
-            continue
-        sha = e["sha256"]
-        if sha in have or sha in sent:
-            continue
-        _copy_object(os.path.join(root_abs, e["path"]), os.path.join(objdir, sha), sha)
-        sent.add(sha)
-    if view.gs is not None:
-        capture_git_unit(root_abs, os.path.join(staging, "git"), view.gs, sc, base_tips)
-    rt.write_json_atomic(os.path.join(staging, "tree.json"), {"version": 1, "entries": tree_entries})
+    for u in walk_units(ut):
+        base = unit_base(staging, u.path)
+        if u.path:
+            _mkdirs_private(base)
+        tree_paths = set(u.sc.untracked) | set(u.sc.included_ignored)
+        tree_entries = [e for e in u.view.entries if e["path"] in tree_paths]
+        tree_entries.sort(key=lambda e: _bkey(e["path"]))
+        for e in tree_entries:
+            if e["type"] != "file":
+                continue
+            sha = e["sha256"]
+            if sha in have or sha in sent:
+                continue
+            _copy_object(os.path.join(u.abs, e["path"]), os.path.join(objdir, sha), sha)
+            sent.add(sha)
+        if u.view.gs is not None:
+            capture_git_unit(u.abs, os.path.join(base, "git"), u.view.gs, u.sc,
+                             base_tips if not u.path else unit_tips.get(u.path, []))
+        rt.write_json_atomic(os.path.join(base, "tree.json"), {"version": 1, "entries": tree_entries})
 
 
 def _fetch_facts(env, args):
@@ -966,8 +1400,13 @@ def capture_source(env, thread, allow_size=False, facts=None):
     rules = mr.resolve_rules(env, root_abs)
     sc = mr.scan(env, root_abs, rules)
     cur = facts.get("current")
+    try:
+        ut = scan_tree(env, root_abs, rules, sc=sc)
+    except BuildError as e:
+        return "error", str(e)
+    extra = [(u.sc, u.abs, u.path) for u in walk_units(ut) if u.path]
     cap = mr.cap_check(env, root_abs, cur is None, bool(allow_size or facts.get("mirror_allow_size")),
-                       prescan=sc)
+                       prescan=sc, extra=extra)
     if cap is not None:
         old = thread.get("error")
         if not (isinstance(old, dict) and old.get("code") == cap["code"]
@@ -977,7 +1416,7 @@ def capture_source(env, thread, allow_size=False, facts=None):
     plan = (False, True) if cur is not None else (True,)
     status, detail = "error", ""
     for full in plan:
-        status, detail = _attempt(env, thread, root_abs, rules, sc if full == plan[0] else None,
+        status, detail = _attempt(env, thread, root_abs, rules, ut if full == plan[0] else None,
                                   facts, full)
         if status == "rejected" and str(detail).startswith("missing_base") and not full:
             continue
@@ -989,19 +1428,20 @@ def capture_source(env, thread, allow_size=False, facts=None):
     return status, detail
 
 
-def _attempt(env, thread, root_abs, rules, sc, facts, full):
+def _attempt(env, thread, root_abs, rules, ut, facts, full):
     rid = thread["root_id"]
-    if sc is None:
-        sc = mr.scan(env, root_abs, rules)
+    mfp = rules.manifest_fingerprint
     try:
-        view1 = live_view(root_abs, sc)
+        if ut is None:
+            ut = scan_tree(env, root_abs, rules)
+        hash_tree(ut, mfp)
     except Mutated as e:
         return "retry", "source changed while reading: %s" % e
     except BuildError as e:
         return "error", str(e)
-    if view1.gs is not None and view1.gs["unmerged"]:
+    if any(u.view.gs is not None and u.view.gs["unmerged"] for u in walk_units(ut)):
         return "retry", "unmerged index entries"
-    fp1 = semantic_fingerprint(view1, rules.manifest_fingerprint)
+    fp1 = ut.fp
     cur = facts.get("current")
     if (not full and cur and cur.get("content_fingerprint") == fp1
             and cur.get("control_epoch") == thread["control_epoch"]
@@ -1012,7 +1452,7 @@ def _attempt(env, thread, root_abs, rules, sc, facts, full):
     staging = ms.new_staging(env, "root", rid)
     try:
         try:
-            _build(root_abs, sc, view1, staging, have, (base or {}).get("tips") or [])
+            _build(ut, staging, have, (base or {}).get("tips") or [], (base or {}).get("unit_tips") or {})
         except Mutated as e:
             return "retry", "source changed during capture: %s" % e
         except BuildError as e:
@@ -1021,25 +1461,28 @@ def _attempt(env, thread, root_abs, rules, sc, facts, full):
         if CAPTURE_HOOK is not None:
             CAPTURE_HOOK()
         try:
-            sc2 = mr.scan(env, root_abs, rules)
-            view2 = live_view(root_abs, sc2)
+            ut2 = scan_tree(env, root_abs, rules)
+            hash_tree(ut2, mfp)
         except Mutated as e:
             return "retry", "source changed during capture: %s" % e
         except BuildError as e:
             return "error", str(e)
-        if semantic_fingerprint(view2, rules.manifest_fingerprint) != fp1:
+        if ut2.fp != fp1:
             return "retry", "source changed during capture"
         ts = rt.now_ts()
-        subs = gitlink_entries(root_abs, view1.gs) if view1.gs is not None else []
+        units = list(walk_units(ut))
+        subs = unit_entries(ut)
+        excluded = sorted({x for u in units for x in u.sc.excluded_present}, key=_bkey)
+        pointers = sum(len(u.sc.lfs_pointer_files) for u in units)
         record = rt.source_generation_record(
             generation_id=rt.new_generation_id(ts), root=thread["root"], root_id=rid,
-            root_kind=sc.root_kind, source_host=env.host(), thread_id=thread["thread_id"],
+            root_kind=ut.sc.root_kind, source_host=env.host(), thread_id=thread["thread_id"],
             control_epoch=thread["control_epoch"], worktree_lock=thread["worktree_lock"],
-            created_at=ts, content_fingerprint=fp1, manifest_fingerprint=rules.manifest_fingerprint,
-            byte_count=sum(view1.sizes.values()),
+            created_at=ts, content_fingerprint=fp1, manifest_fingerprint=mfp,
+            byte_count=sum(sum(u.view.sizes.values()) for u in units),
             base_generation=base["generation_id"] if base else None, submodules=subs,
-            excluded_present=sc.excluded_present,
-            lfs={"pointer_files": len(sc.lfs_pointer_files), "unsmudged": bool(sc.lfs_pointer_files)},
+            excluded_present=excluded,
+            lfs={"pointer_files": pointers, "unsmudged": bool(pointers)},
             payload=ms.hash_payload(staging), complete_hosts=[])
         problems = rt.validate_generation_record(record)
         if problems:
@@ -1084,6 +1527,13 @@ def source_status(env, root_id=None, thread_id=None):
                                        "control_epoch", "base_generation", "byte_count",
                                        "manifest_fingerprint")}
         cur["tips"] = tips
+        cur["unit_tips"] = {}
+        gdir = ms.generation_dir(env, "root", root_id, rec["generation_id"])
+        for e in rec.get("submodules") or []:
+            if isinstance(e, dict) and e.get("state") == "initialized" and _safe_rel(e.get("path")):
+                us = _read_json(os.path.join(unit_base(gdir, e["path"]), "git", "state.json"))
+                if us is not None:
+                    cur["unit_tips"][e["path"]] = list(us.get("tips") or [])
     idx = ms.load_index(env, "root", root_id)
     try:
         objs = sorted(n for n in os.listdir(store_paths(env, root_id)["files"]) if HEX64.match(n))
@@ -1240,7 +1690,8 @@ def cmd_materialize_source(env, args):
     failure = None
     try:
         _tree, state = reconstruct(rec, gen_dir, sp["base"], dest_abs, shared=False)
-        fp = fingerprint_dir(dest_abs, rec["root_kind"], rec["manifest_fingerprint"], skip=preserved)
+        fp = fingerprint_dir(dest_abs, rec["root_kind"], rec["manifest_fingerprint"], skip=preserved,
+                             submodules=rec["submodules"])
         if fp != rec["content_fingerprint"]:
             failure = "materialized tree does not match the generation fingerprint"
     except (ms.PromotionError, BuildError, Mutated) as e:
@@ -1250,7 +1701,11 @@ def cmd_materialize_source(env, args):
             shutil.rmtree(dest_abs, ignore_errors=True)
         rt.err(failure)
         return rt.EX_FAIL
-    ptrs = (state or {}).get("lfs_pointer_files") or []
+    ptrs = list((state or {}).get("lfs_pointer_files") or [])
+    for e in rec["submodules"]:
+        if e["state"] == "initialized":
+            us = _read_json(os.path.join(unit_base(gen_dir, e["path"]), "git", "state.json")) or {}
+            ptrs += [e["path"] + "/" + p for p in us.get("lfs_pointer_files") or []]
     line = mr.notice(rec["excluded_present"], dest_abs, mr.lfs_unsmudged(dest_abs, ptrs))
     if line:
         sys.stdout.write(line + "\n")

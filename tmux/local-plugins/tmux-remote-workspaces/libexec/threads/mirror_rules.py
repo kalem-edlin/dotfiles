@@ -39,7 +39,10 @@ resolve_rules(env, root_abs) -> Rules
     `[<host>/<owner>/<repo>]` when it equals the remote identity (linked
     worktrees share the origin, so they match too); `[~/<path>]` when the
     root_rel equals <path> or lies under it.
-scan(env, root_abs, rules=None) -> Scan
+scan(env, root_abs, rules=None, prefix=None) -> Scan
+    `prefix` (a superproject-relative path) marks a submodule unit (W4): rules
+    match `<prefix>/<path>`, `.excluded_present` is superproject-relative and
+    every other list stays relative to `root_abs`.
     .included_ignored  sorted root-relative files and symlinks the source
                        channel must carry besides tracked and untracked files:
                        git-ignored files not excluded by the rules (git
@@ -58,13 +61,15 @@ scan(env, root_abs, rules=None) -> Scan
     files), the v2 state dir, rw's own state dir (staging, backups, prior
     generations) are never entered and never reported (code rule, D9
     amendment).
-size_account(scan, root_abs) -> {bytes, contributors}
+size_account(scan, root_abs, extra=None) -> {bytes, contributors}
+    `extra`: [(Scan, abs, prefix)] of submodule units, counted by their
+    superproject-relative paths.
     Logical bytes of tracked + untracked + included ignored regular files
     (git's LFS object store and excluded paths are never counted).
     contributors: the ten largest groups, each file under its path truncated
     to two components, sorted by bytes desc then path bytewise asc,
     [{path, bytes}].
-cap_check(env, root_abs, first_generation, allow_size, prescan=None)
+cap_check(env, root_abs, first_generation, allow_size, prescan=None, extra=None)
     None when allowed, else the thread error object {code:
     "first_generation_over_cap", message, at, details: {bytes, cap,
     contributors}}. Only a first generation is capped; allow_size passes it.
@@ -373,6 +378,7 @@ class Scan:
         self.symlinks = []
         self.lfs_pointer_files = []
         self.sizes = {}
+        self.prefix = ""  # superproject-relative path of a submodule unit
 
 
 def _skip_rels(env, root_abs):
@@ -424,11 +430,29 @@ def _is_lfs_pointer_file(path):
     return data.startswith(_LFS_MAGIC) and b"\noid sha256:" in data
 
 
-def scan(env, root_abs, rules=None):
+class _Prefixed:
+    """Matcher view for a submodule unit: every path is asked as the
+    superproject-relative path `<prefix>/<path>`, so manifest rules address
+    nested content from the superproject's root (D11)."""
+
+    def __init__(self, matcher, prefix_b):
+        self.matcher = matcher
+        self.prefix_b = prefix_b + b"/"
+
+    def ask(self, items):
+        return self.matcher.ask([self.prefix_b + i for i in items])
+
+
+def scan(env, root_abs, rules=None, prefix=None):
+    """Scan a root. `prefix` (a superproject-relative path) marks the root as
+    a submodule unit: rules are matched against `<prefix>/<path>` and
+    `.excluded_present` is reported superproject-relative; every other list
+    stays relative to `root_abs`."""
     root_abs = os.path.realpath(root_abs)
     if rules is None:
         rules = resolve_rules(env, root_abs)
     sc = Scan(root_abs, rules)
+    sc.prefix = prefix or ""
     root_b = os.fsencode(root_abs)
     skip = _skip_rels(env, root_abs)
     included, excluded, symlinks = set(), set(), set()
@@ -447,7 +471,8 @@ def scan(env, root_abs, rules=None):
         if ignored:
             included.add(rel)
 
-    with Matcher(rules.rules) as m:
+    with Matcher(rules.rules) as m0:
+        m = _Prefixed(m0, os.fsencode(prefix).rstrip(b"/")) if prefix else m0
 
         def walk(top):
             stack = [top]
@@ -491,7 +516,8 @@ def scan(env, root_abs, rules=None):
             _scan_git(root_abs, root_b, sc, m, skip, excluded, record, walk)
 
     sc.included_ignored = sorted(included, key=_bkey)
-    sc.excluded_present = sorted((_fs(x) for x in excluded), key=_bkey)
+    pre = (prefix.rstrip("/") + "/") if prefix else ""
+    sc.excluded_present = sorted((pre + _fs(x) for x in excluded), key=_bkey)
     sc.symlinks = sorted(symlinks, key=_bkey)
     sc.sizes = sizes
     sc.tracked = sorted(set(sc.tracked), key=_bkey)
@@ -598,36 +624,40 @@ def _lfs_pointers(root_abs, tracked):
 # ---------------------------------------------------------------------------
 
 
-def size_account(sc, root_abs):
-    sizes = getattr(sc, "sizes", None)
-    paths = list(sc.tracked) + list(sc.untracked) + list(sc.included_ignored)
+def size_account(sc, root_abs, extra=None):
+    """`extra`: [(Scan, abs_path, superproject-relative prefix)] of submodule
+    units, counted under their superproject-relative paths."""
     total = 0
     groups = {}
-    seen = set()
-    for p in paths:
-        if p in seen:
-            continue
-        seen.add(p)
-        if sizes is not None and p in sizes:
-            n = sizes[p]
-        elif sizes is not None and p in sc.symlinks:
-            continue
-        else:
-            kind, n = _classify(os.path.join(os.fsencode(root_abs), os.fsencode(p)))
-            if kind != "f":
+    for scan_, abs_, prefix in [(sc, root_abs, "")] + list(extra or []):
+        sizes = getattr(scan_, "sizes", None)
+        paths = list(scan_.tracked) + list(scan_.untracked) + list(scan_.included_ignored)
+        seen = set()
+        for p in paths:
+            if p in seen:
                 continue
-        total += n
-        key = "/".join(p.split("/")[:2])
-        groups[key] = groups.get(key, 0) + n
+            seen.add(p)
+            if sizes is not None and p in sizes:
+                n = sizes[p]
+            elif sizes is not None and p in scan_.symlinks:
+                continue
+            else:
+                kind, n = _classify(os.path.join(os.fsencode(abs_), os.fsencode(p)))
+                if kind != "f":
+                    continue
+            total += n
+            full = (prefix.rstrip("/") + "/" + p) if prefix else p
+            key = "/".join(full.split("/")[:2])
+            groups[key] = groups.get(key, 0) + n
     top = sorted(groups.items(), key=lambda kv: (-kv[1], _bkey(kv[0])))[:10]
     return {"bytes": total, "contributors": [{"path": k, "bytes": v} for k, v in top]}
 
 
-def cap_check(env, root_abs, first_generation, allow_size, prescan=None):
+def cap_check(env, root_abs, first_generation, allow_size, prescan=None, extra=None):
     if not first_generation or allow_size:
         return None
     sc = prescan if prescan is not None else scan(env, root_abs)
-    acct = size_account(sc, root_abs)
+    acct = size_account(sc, root_abs, extra)
     cap = env.first_generation_cap_bytes
     if acct["bytes"] <= cap:
         return None
