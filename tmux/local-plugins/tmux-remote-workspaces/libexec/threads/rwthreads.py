@@ -5,8 +5,10 @@ Design: docs/tasks/remote-thread-mirroring.md. The binding decisions are the
 "P0 and P1 implementation contract" (I1-I13); comments below cite them.
 
 Reached as `rw threads <subcommand>` (scripts/rw). Public subcommands:
-whoami, watch, show, pin, unpin. Internal ones: ingest, process-spool,
-show --local, run-hook, prune-journal.
+whoami, watch, show, pin, unpin, list. Internal ones: ingest, process-spool,
+show --local, run-hook, prune-journal, client, watch --control (the private
+control stream), and the generation commands. `list`, the control stream
+and the laptop client live in control_plane.py (P2, W7).
 
 Everything here is gated by thread_mirroring.mode (I1): `off` and `control`
 (not built yet) exit 7 before any file, directory or process is created.
@@ -92,6 +94,7 @@ PLUGIN_DIR = os.path.dirname(
 # instead of importing the script a second time.
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import mirror_rules  # noqa: E402
+import control_plane  # noqa: E402
 import mirror_store  # noqa: E402
 import mirror_transport  # noqa: E402
 import mirror_conv  # noqa: E402
@@ -113,6 +116,7 @@ def _bind_siblings():
     if me is None or getattr(me, "_bind_siblings", None) is not _bind_siblings:
         me = _Self()
     mirror_rules.rt = me
+    control_plane.rt = me
     mirror_store.rt = me
     mirror_transport.rt = me
     mirror_transport.ms = mirror_store
@@ -542,6 +546,10 @@ class Store:
         self.locks = os.path.join(self.root, "worktree-locks")
         self.seen = os.path.join(self.root, "seen")
         self.waiters = os.path.join(self.root, "waiters")
+        # P2 (D13): control-stream wake FIFOs and the revision counter. A
+        # separate directory, so a public watch is never woken by them.
+        self.control_waiters = os.path.join(self.root, "control-waiters")
+        self.control_rev_path = os.path.join(self.root, "control-revision")
         self.hooks = os.path.join(self.root, "hooks")
         self.journal = os.path.join(self.root, "journal.jsonl")
         self.meta_path = os.path.join(self.root, "journal-meta.json")
@@ -576,6 +584,23 @@ class Store:
     def save_thread(self, t):
         t["updated_at"] = iso(now_ts())
         write_json_atomic(self.thread_path(t["thread_id"]), t)
+        self.bump_control_revision()  # every thread-record change (D13)
+
+    # --- control revision (D13) -------------------------------------------
+    def control_revision(self):
+        try:
+            with open(self.control_rev_path) as f:
+                return int(f.read().strip())
+        except (OSError, ValueError):
+            return 0
+
+    def bump_control_revision(self):
+        """Increment the control revision (the caller holds the lock) and
+        wake the control streams. Never touches the journal waiters or the
+        on-status hook."""
+        ensure_dir(self.root)
+        write_atomic(self.control_rev_path, ("%d\n" % (self.control_revision() + 1)).encode("ascii"))
+        notify_waiters(self, self.control_waiters)
 
     def list_threads(self):
         out = []
@@ -952,14 +977,15 @@ def prune_locked(env, st, meta, keep_seconds):
 # --- I9 wake FIFOs ---------------------------------------------------------
 
 
-def notify_waiters(st):
+def notify_waiters(st, directory=None):
     """One byte to every waiter FIFO. ENXIO means the watcher is gone."""
+    directory = directory or st.waiters
     try:
-        names = os.listdir(st.waiters)
+        names = os.listdir(directory)
     except OSError:
         return
     for n in names:
-        path = os.path.join(st.waiters, n)
+        path = os.path.join(directory, n)
         try:
             fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
         except OSError as e:
@@ -979,9 +1005,10 @@ class Waiter:
     """A registered wake FIFO. The read end is non-blocking; the write end is
     held open so the FIFO never reports EOF while this watcher lives."""
 
-    def __init__(self, st):
-        ensure_dir(st.waiters)
-        self.path = os.path.join(st.waiters, "%d-%s.fifo" % (os.getpid(), uuid.uuid4().hex[:8]))
+    def __init__(self, st, directory=None):
+        directory = directory or st.waiters
+        ensure_dir(directory)
+        self.path = os.path.join(directory, "%d-%s.fifo" % (os.getpid(), uuid.uuid4().hex[:8]))
         os.mkfifo(self.path, 0o600)
         self.rfd = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK)
         self.wfd = os.open(self.path, os.O_WRONLY)
@@ -1877,6 +1904,8 @@ WATCH_USAGE = ("watch [<id>] [--after <sequence>] [--caller-tag <tag>] [--status
 
 
 def cmd_watch(env, args):
+    if args[:1] == ["--control"]:  # private duplex stream (D13); never public
+        return control_plane.cmd_watch_control(env, args)
     p = parse_watch(args)
     if p is None:
         return usage_error(WATCH_USAGE)
@@ -2331,6 +2360,11 @@ commands:
       Whether a root is mirrored or status-only (never_mirror).
   mirror-now <id> --allow-size            (internal)
       Confirm a first generation over the size cap; never takes control.
+  list [--json] [--host <alias>] [--root <path>] [--status <status>]
+      One row per thread, from the authority.
+  client [--tmux-server-pid <pid>]
+      Internal: the laptop's control-stream client (spool flush, heartbeat,
+      feed.json). Non-authority hosts only.
 
 exit codes: 0 ok, 1 failure, 6 authority unreachable, 7 mode off or not
   built, 10 one-shot cursor expired, 44 unknown thread, 64 usage.
@@ -2449,6 +2483,10 @@ def main(argv):
         return cmd_watch(env, args)
     if cmd == "show":
         return cmd_show(env, args)
+    if cmd == "list":
+        return control_plane.cmd_list(env, args)
+    if cmd == "client":
+        return control_plane.cmd_client(env, args)
     if cmd == "pin":
         return cmd_pin(env, args, True)
     if cmd == "unpin":

@@ -11,6 +11,8 @@
 P2_COMMANDS=(
   "list"
   "list --json"
+  "list --host laptop"
+  "client --tmux-server-pid 1"
   "mirror-rules /tmp"
   "mirror-now 00000000-0000-4000-8000-000000000000 --allow-size"
   "eligibility /tmp"
