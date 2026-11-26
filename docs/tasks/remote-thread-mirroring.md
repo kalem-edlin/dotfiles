@@ -686,6 +686,8 @@ Built from `docs/tasks/remote-thread-mirroring-p2-plan.md` on branch `feat/remot
 - I27 Picker: `ctrl-v` (or `C-a v`) views a remote-thread row, because bare letters type into the picker's query (D104); `enter` and `C-a T` do nothing on such a row. The view popup opens after the picker exits, since tmux draws one popup per client. Duplicate suppression is recorded as D113 in `docs/tmux-agent-sessions.md`.
 - I28 Watchman: one persistent `watchman -j` subscription process per locally controlled root with `settle`; the periodic pass always remains and covers a missing or failing Watchman.
 - I29 The archive seed reads each enumerated provider file directly with the stat/hash/copy/stat/hash check instead of `export`. A partial tail older than an hour is skipped rather than deferring the completion marker forever.
+- I30 The mirror loop's default passes run every 8 s (conversations) and 25 s (sources). The sandbox lag run with 10 s and 30 s passes measured a conversation maximum of 10.37 s: a pass that starts at the deadline still needs its capture and push. D3's 10 s and 30 s are bounds on promotion lag, so the schedule leaves room under them.
+- I31 Outside `shadow`, `scripts/threads-launch.sh` removes a `feed.json` left from an earlier shadow period (and nothing else), so a rollback to `off` does not leave stale remote-thread rows in the picker.
 
 ### Findings and outcomes
 

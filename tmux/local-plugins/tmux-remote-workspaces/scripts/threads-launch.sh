@@ -7,7 +7,8 @@
 #
 # Nothing starts unless thread_mirroring.mode is exactly "shadow" (docs:
 # remote-thread-mirroring-p2-plan.md, "Shadow isolation"). In `off` and
-# `control` this script runs jq and nothing else: no python, no ssh.
+# `control` this script runs jq and nothing else (no python, no ssh), and
+# removes a stale feed.json (remove_stale_feed).
 #
 # Config: $TMUX_REMOTE_WORKSPACES_CONFIG, else the plugin's config.json.
 
@@ -58,8 +59,21 @@ start_mirror_loop() {
   threads_detached "$RWTHREADS" mirror-loop --tmux-server-pid "$tmux_pid"
 }
 
+# Outside shadow, a feed.json left from an earlier shadow period would keep
+# the picker showing stale remote-thread rows, so it is removed. Nothing is
+# created and no other v2 path is touched.
+remove_stale_feed() {
+  local feed="${THREAD_MIRROR_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/thread-mirror-v2}/feed.json"
+  if [ -f "$feed" ] && [ ! -L "$feed" ]; then
+    rm -f -- "$feed"
+  fi
+}
+
 threads_launch_main() {
-  [ "$(threads_mode)" = "shadow" ] || return 0
+  if [ "$(threads_mode)" != "shadow" ]; then
+    remove_stale_feed
+    return 0
+  fi
   local is_authority=0
   threads_is_authority && is_authority=1
   [ "$is_authority" = 1 ] || start_threads_client

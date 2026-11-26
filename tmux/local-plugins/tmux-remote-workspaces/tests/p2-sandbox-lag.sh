@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC2016 # bash -c bodies are deliberately single-quoted
-# Sandbox lag evidence for P2-P06 with the PRODUCTION intervals (conversation
-# 10 s, source 30 s, settle 2 s), measured with p2-drill.sh against the fake
+# Sandbox lag evidence for P2-P06 with the PRODUCTION intervals (the code
+# defaults: conversation 8 s, source 25 s, settle 2 s), measured with p2-drill.sh against the fake
 # two hosts: stub tmux, fake ssh, fake watchman, throwaway repos. Nothing real
 # is touched. Not a test_*.sh file: it takes about 10-15 minutes per mode.
 #

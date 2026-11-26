@@ -18,10 +18,11 @@ authority). Per pass:
                     pass is skipped quietly.
   3. conversations  every locally controlled hot thread (mirror_conv
                     .eligibility) at least every RW_THREADS_MIRROR_CONV_SECONDS
-                    (10); a thread whose transcript did not change since its
+                    (8, so promotion lands inside the 10 s bound); a thread whose transcript did not change since its
                     last successful snapshot costs one stat(2), not a copy.
   4. sources        one capture per root (the thread holding the worktree
-                    lock) at least every RW_THREADS_MIRROR_SOURCE_SECONDS (30),
+                    lock) at least every RW_THREADS_MIRROR_SOURCE_SECONDS (25, for
+                    the 30 s bound),
                     earlier when Watchman reports a settled idle burst.
   5. pulls          non-authority host only: hot threads controlled elsewhere
                     are pulled from the authority at the same cadences (the
@@ -74,8 +75,8 @@ USAGE = "mirror-loop [--tmux-server-pid <pid>] [--once]"
 PRUNE_USAGE = "prune-mirrors [--now <epoch>] [--json]"
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-DEFAULT_CONV_SECONDS = 10.0
-DEFAULT_SOURCE_SECONDS = 30.0
+DEFAULT_CONV_SECONDS = 8.0  # D3 bound 10 s minus capture and push time
+DEFAULT_SOURCE_SECONDS = 25.0  # D3 bound 30 s minus capture and push time
 DEFAULT_SETTLE_MS = 2000
 WATCH_MIN_GAP = 2.0
 WATCH_EXCLUDED_DIRS = (".git", "node_modules", "DerivedData", ".venv")

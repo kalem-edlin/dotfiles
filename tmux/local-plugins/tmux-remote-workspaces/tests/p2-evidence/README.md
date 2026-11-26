@@ -45,7 +45,14 @@ Prerequisites (all of them, before any drill):
    on the mini (`ssh mini "$RWBIN threads whoami --json"`). If the laptop shows
    `kalems-macbook-pro` instead of `laptop`, stop: pin the hostname first.
 5. Processes: `pgrep -fl 'rwthreads.py (client|mirror-loop)'` shows one client
-   and one loop on the laptop and one loop on the mini.
+   and one loop on the laptop and one loop on the mini. The mini's loop runs
+   only while its tmux server runs (R16): start one there if `pgrep tmux` is
+   empty.
+5b. Rebuild the agent picker on the laptop so `prefix o` has the W8 rows,
+   with the same command `setup/lib.sh` runs:
+   `go -C ~/Developer/dotfiles/tmux/local-plugins/tmux-agent-sessions/picker build -trimpath -ldflags='-s -w' -o ../bin/agent-picker .`
+   then reload tmux. `tmux list-keys | grep agent-picker` confirms
+   `prefix o` is bound to it.
 6. Drill fixtures. On the laptop: `~/Developer/p2-drill-repo` (a git repo with
    an `origin` remote and a few files). Start `claudef` in it and send one
    prompt, so a laptop-controlled thread exists:
@@ -68,7 +75,9 @@ passes only when every criterion in its section and these standing ones hold:
   what the agents themselves write. Check afterwards that mtimes under
   `~/.claude/projects` and `~/.pi/agent/sessions` changed only for the drill
   threads, and that `rw status` is unchanged (legacy ownership untouched).
-- **Lag bounds.** Conversation promotion at most 10 s, source at most 30 s,
+- **Lag bounds.** Conversation promotion at most 10 s, source at most 30 s
+  (the loop's passes run every 8 s and 25 s to leave room for capture and
+  push),
   measured by `p2-drill.sh` with about 0.5 s plus one list call of resolution.
   Report the exact numbers; a value up to 1 s above a bound counts as the
   bound only when that resolution explains it.
@@ -293,7 +302,8 @@ Run when P2 is finished or has failed:
 pkill -f 'rwthreads.py client' ; pkill -f 'rwthreads.py mirror-loop'   # or reload tmux
 pgrep -fl 'rwthreads.py|watchman --persistent' ; echo "exit $?"        # expect no rows, exit 1
 rw threads whoami; echo "exit $?"                                      # expect 7
-rm -f "$STATE/feed.json"        # off does not remove it; a stale feed would still show picker rows
+tmux source-file ~/.config/tmux/tmux.conf   # threads-launch.sh removes a stale feed.json outside shadow
+test ! -e "$STATE/feed.json" && echo "feed removed"
 git update-index --no-skip-worktree tmux/local-plugins/tmux-remote-workspaces/config.json
 git checkout -- tmux/local-plugins/tmux-remote-workspaces/config.json  # back to the tracked off config
 sleep 120; find "$STATE" -newermt '-110 seconds' -type f | head         # nothing new appears

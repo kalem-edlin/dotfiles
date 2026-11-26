@@ -80,6 +80,22 @@ eq "plugin load (off): no client process" "$(clients)" "0"
 eq "plugin load (off): no ssh call" "$(ssh_calls)" "0"
 check "plugin load (off): no v2 state created" test ! -e "$L_STATE"
 
+# A feed.json left from an earlier shadow period is removed outside shadow
+# (rollback), and only that file: the rest of the v2 state stays as it was.
+for mode in off control; do
+  threads_config "\"mode\": \"$mode\", \"authority\": \"fakeworker\""
+  mkdir -p "$L_STATE/client" && chmod 700 "$L_STATE" "$L_STATE/client"
+  echo '{"schema":"thread-mirror-v2/feed"}' >"$L_STATE/feed.json"
+  echo 3 >"$L_STATE/client/revision"
+  : >"$FAKE_SSH_LOG"
+  bash "$LAUNCH"
+  check "launcher ($mode): a stale feed.json is removed" test ! -e "$L_STATE/feed.json"
+  check "launcher ($mode): other v2 state is left alone" test -f "$L_STATE/client/revision"
+  eq "launcher ($mode): still no client process" "$(clients)" "0"
+  eq "launcher ($mode): still no ssh call" "$(ssh_calls)" "0"
+done
+rm -rf "$L_STATE"
+
 # --- shadow, not the authority: exactly one client ------------------------------------
 threads_shadow '"client_heartbeat_seconds": 0.5'
 : >"$FAKE_SSH_LOG"
