@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Shared fixtures for the P2 (mirror prototype) thread tests. Sourced after
-# lib.sh, rw_test_sandbox and threads_lib.sh. No tmux server, no real ssh, no
-# real watchman, no network. Later units may append to P2_COMMANDS.
+# lib.sh, rw_test_sandbox and threads_lib.sh. No tmux server, no real ssh,
+# no network. Later units may append to P2_COMMANDS.
 #
 # shellcheck disable=SC2034 # P2_COMMANDS and the exports are used by the sourcing tests
 
 # Every P2 subcommand later units add. The gate test runs each one in `off`
-# and `control` and expects exit 7 with nothing created, no ssh, no watchman
+# and `control` and expects exit 7 with nothing created, no ssh
 # and no process left behind.
 P2_COMMANDS=(
   "list"
@@ -19,6 +19,9 @@ P2_COMMANDS=(
   "client"
   "mirror-loop"
   "mirror-loop --once"
+  "mirror-kick"
+  "mirror-kick --reason handoff"
+  "mirror-kick --thread 00000000-0000-4000-8000-000000000000 --reason status"
   "snapshot-source"
   "materialize-source"
   "source-status --root-id 1"
@@ -37,78 +40,15 @@ P2_COMMANDS=(
   "fetch-generation --kind root --key 1"
   "mark-complete --kind root --key 1 --gid x --host laptop"
   "reconcile-mirrors"
+  "subscribe"
+  "unsubscribe"
 )
 
-# p2_install_fakes -- a fake `watchman` on $SANDBOX/bin that appends its argv
-# (one line per call) to $FAKE_WATCHMAN_LOG and prints `{}`; the mirror loop is
-# pointed at it (RW_THREADS_WATCHMAN_BIN), never at a real watchman. The
-# persistent form (`--persistent ... -j`, what the mirror loop starts) reads one
-# subscribe command from stdin, logs it ("subscribe <json>"), acknowledges it,
-# sends the baseline fresh-instance notification and then forwards every event
-# file $FAKE_WATCHMAN_EVENTS/*.evt whose first line is its subscribed root
-# (second line: the notification as JSON) until its stdin closes. It prints
-# its documents pretty-printed (several lines each) on purpose.
-# `watch-project <root>` answers {"watch": <root>}. Idempotent.
+# p2_install_fakes -- the P2 test doubles that need no process: no power
+# listener (RW_THREADS_POWER_EVENTS_CMD=none, so a test loop never starts
+# osascript; tests that want one set their own command after this). Idempotent.
 p2_install_fakes() {
-  export FAKE_WATCHMAN_LOG="$SANDBOX/watchman.log"
-  export FAKE_WATCHMAN_EVENTS="$SANDBOX/watchman-events"
-  mkdir -p "$FAKE_WATCHMAN_EVENTS"
-  : >"$FAKE_WATCHMAN_LOG"
-  cat >"$SANDBOX/bin/watchman" <<'WM'
-#!/usr/bin/python3
-import glob, json, os, select, sys
-args = sys.argv[1:]
-log = os.environ.get("FAKE_WATCHMAN_LOG", "/dev/null")
-with open(log, "a") as f:
-    f.write(" ".join(args) + "\n")
-if "watch-project" in args:
-    print(json.dumps({"version": "fake", "watch": args[-1]}))
-    sys.exit(0)
-if "--persistent" in args:
-    line = sys.stdin.readline()
-    with open(log, "a") as f:
-        f.write("subscribe " + line)
-    cmd = json.loads(line)
-    root, name = cmd[1], cmd[2]
-
-    def out(o):
-        sys.stdout.write(json.dumps(o, indent=1) + "\n")  # pretty-printed, as the CLI does by default
-        sys.stdout.flush()
-
-    out({"version": "fake", "subscribe": name})
-    out({"subscription": name, "root": root, "is_fresh_instance": True, "files": []})
-    evdir = os.environ.get("FAKE_WATCHMAN_EVENTS", "")
-    while True:
-        r, _w, _x = select.select([sys.stdin], [], [], 0.05)
-        if r and sys.stdin.readline() == "":
-            break
-        for f in sorted(glob.glob(evdir + "/*.evt")):
-            try:
-                with open(f) as fh:
-                    first, rest = fh.read().split("\n", 1)
-            except (OSError, ValueError):
-                continue
-            if first == root:
-                os.unlink(f)
-                out(json.loads(rest))
-    sys.exit(0)
-print("{}")
-WM
-  chmod +x "$SANDBOX/bin/watchman"
-  export RW_THREADS_WATCHMAN_BIN="$SANDBOX/bin/watchman"
-}
-
-# p2_watchman_event <root-abs> <file>... -- make the fake watchman for that
-# root send one settled (non-fresh) subscription notification naming the files.
-p2_watchman_event() {
-  local root="$1" tmp
-  shift
-  tmp="$FAKE_WATCHMAN_EVENTS/.tmp-$$-$RANDOM"
-  {
-    printf '%s\n' "$root"
-    jq -nc --arg root "$root" '{subscription: "rw-mirror", root: $root, is_fresh_instance: false, files: $ARGS.positional}' --args "$@"
-  } >"$tmp"
-  mv "$tmp" "$FAKE_WATCHMAN_EVENTS/$$-$RANDOM.evt"
+  export RW_THREADS_POWER_EVENTS_CMD=none
 }
 
 # p2_fake_clock <epoch-seconds> -- time for rwthreads.py's now_ts().
@@ -162,4 +102,31 @@ p2_procs_matching() {
     esac
   done < <(/bin/ps axww -o command= 2>/dev/null)
   printf '%s\n' "$n"
+}
+
+# p2_write_fake_turn <path> -- a script that plays one agent turn of the
+# laptop thread through the publisher spool, as the taps and hooks would:
+# `fake-turn <seconds>` appends the prompt to the transcript, spools
+# UserPromptSubmit (a committed `working` event, which kicks the mirror
+# loop), sleeps while the "agent works" (a source drill edits the marker
+# meanwhile), appends the answer, and spools Stop (the `awaiting` event that
+# ends the turn). Needs $RW, $L_STATE, $S1, $LPROJ and $CFILE set when it is
+# written (they are baked in); it uses the sandbox environment it inherits.
+# With FAKE_TURN_QUIET set the turn leaves the transcript alone (events only).
+p2_write_fake_turn() {
+  {
+    printf '#!/usr/bin/env bash\nset -u\nRW=%q\nL_STATE=%q\nS1=%q\nLPROJ=%q\nCFILE=%q\n' "$RW" "$L_STATE" "$S1" "$LPROJ" "$CFILE"
+    declare -f raw_file raw_claude
+    cat <<'BODY'
+secs="${1:-3}"
+[ -n "${FAKE_TURN_QUIET:-}" ] || printf '{"type":"user","sessionId":"%s","cwd":"%s","message":"prompt"}\n' "$S1" "$LPROJ" >>"$CFILE"
+raw_claude "$L_STATE" UserPromptSubmit "$S1" "$LPROJ" "{\"transcript_path\":\"$CFILE\"}"
+"$RW" threads process-spool
+sleep "$secs"
+[ -n "${FAKE_TURN_QUIET:-}" ] || printf '{"type":"assistant","sessionId":"%s","cwd":"%s","message":"answer"}\n' "$S1" "$LPROJ" >>"$CFILE"
+raw_claude "$L_STATE" Stop "$S1" "$LPROJ" "{\"transcript_path\":\"$CFILE\",\"last_assistant_message\":\"All set.\\nAwaiting your input.\"}"
+"$RW" threads process-spool
+BODY
+  } >"$1"
+  chmod +x "$1"
 }

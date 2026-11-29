@@ -42,12 +42,11 @@ off_case() { # <label> <config-body or ->
 }
 
 # p2_gate_case <label> <message> -- every P2 command exits 7 with the gate
-# message and creates nothing, starts no process, calls neither ssh nor
-# watchman (the config is already set by the caller).
+# message and creates nothing, starts no process, calls no ssh and writes no
+# mirror kick request (the config is already set by the caller).
 p2_gate_case() {
   local label="$1" msg="$2" sub out rc procs_before
   : >"$FAKE_SSH_LOG"
-  : >"$FAKE_WATCHMAN_LOG"
   procs_before="$(p2_procs_matching rwthreads)"
   rm -rf "$SANDBOX/explicit-state"
   for sub in "${P2_COMMANDS[@]}"; do
@@ -60,7 +59,6 @@ p2_gate_case() {
   eq "$label: P2 commands created no thread-mirror-v2 path" "$(v2_dirs)" "0"
   check "$label: P2 commands did not create THREAD_MIRROR_STATE_DIR" test ! -e "$SANDBOX/explicit-state"
   eq "$label: P2 commands made no ssh call" "$(wc -l <"$FAKE_SSH_LOG" | tr -d ' ')" "0"
-  eq "$label: P2 commands made no watchman call" "$(wc -l <"$FAKE_WATCHMAN_LOG" | tr -d ' ')" "0"
   eq "$label: P2 commands left no process behind" "$(p2_procs_matching rwthreads)" "$procs_before"
 }
 off_case "no block" -
@@ -103,7 +101,7 @@ eq "rw unknown command still exits 64" "$?" "64"
 "$RW" >/dev/null 2>&1
 eq "rw with no command still exits 64" "$?" "64"
 check "rw config.json default: mode off, authority mini" bash -c \
-  'jq -e ".thread_mirroring == {mode:\"off\",authority:\"mini\",recent_days:30,on_status:null,on_status_timeout_seconds:5,first_generation_cap_bytes:1073741824,never_mirror:[\"Developer/tools\",\"Developer/ghidra_proj\"],client_heartbeat_seconds:60,absent_after_seconds:120,safety_pass_seconds:120}" "$1" >/dev/null' _ "$RW_PLUGIN/config.json"
+  'jq -e ".thread_mirroring == {mode:\"off\",authority:\"mini\",recent_days:30,on_status:[\"hooks/on-status-webhook\"],on_status_timeout_seconds:5,first_generation_cap_bytes:1073741824,never_mirror:[\"Developer/tools\",\"Developer/ghidra_proj\"],client_heartbeat_seconds:60,absent_after_seconds:120,safety_pass_seconds:120}" "$1" >/dev/null' _ "$RW_PLUGIN/config.json"
 
 # --- shadow: host identity (I3) -------------------------------------------------
 threads_shadow

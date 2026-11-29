@@ -10,7 +10,7 @@
     "mode": "off",
     "authority": "mini",
     "recent_days": 30,
-    "on_status": null,
+    "on_status": ["hooks/on-status-webhook"],
     "on_status_timeout_seconds": 5,
     "first_generation_cap_bytes": 1073741824,
     "never_mirror": ["Developer/tools", "Developer/ghidra_proj"],
