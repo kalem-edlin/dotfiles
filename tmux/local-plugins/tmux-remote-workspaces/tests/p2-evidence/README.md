@@ -47,12 +47,18 @@ Prerequisites (all of them, before any drill):
    both hosts have the same `mirror-ignore`. Compare:
    `rw threads mirror-rules ~/Developer/p2-drill-repo` on both hosts must give
    the same manifest fingerprint.
-3. Both configs have `thread_mirroring.mode` = `shadow`. `config.json` is
-   tracked and must stay `off` in git: on each host run
-   `git update-index --skip-worktree tmux/local-plugins/tmux-remote-workspaces/config.json`
-   first, edit it, and never commit it. Reload tmux on both hosts
-   (`tmux source-file ~/.config/tmux/tmux.conf`) so the plugin starts one client
-   (laptop only) and one mirror loop per host.
+3. Turn shadow on with one command per host, mini first:
+   `ssh mini "$RWBIN threads mode shadow"`, then `rw threads mode shadow` on
+   the laptop. It writes the host-local override `$STATE/mode` (0600),
+   never edits the tracked `config.json` (which stays `off`), and runs the
+   plugin launcher, so one client (laptop only) and one mirror loop per host
+   start when that host's tmux server runs. `rw threads mode` on each host
+   must print `mode: shadow`, `source: override (...)`, `config.json: off`.
+   If a loop did not start (no tmux server at the time), reload tmux there
+   (`tmux source-file ~/.config/tmux/tmux.conf`). Optional for webhook
+   wake-ups: a host-local `on_status` other than the shipped
+   `hooks/on-status-webhook` needs the old skip-worktree edit; the default
+   needs none.
 4. `rw threads whoami --json` shows `"host":"laptop"`, `"authority":"mini"`,
    `"mode":"shadow"` on the laptop and `"host":"mini"`, `"is_authority":true`
    on the mini (`ssh mini "$RWBIN threads whoami --json"`). If the laptop shows
@@ -353,18 +359,17 @@ never attaches or resumes a provider.
 Run when P2 is finished or has failed:
 
 ```sh
-# on each host: set thread_mirroring.mode back to "off", then
-pkill -f 'rwthreads.py client' ; pkill -f 'rwthreads.py mirror-loop'   # or reload tmux
-pgrep -fl 'rwthreads.py|watchman --persistent' ; echo "exit $?"        # expect no rows, exit 1
+# on each host (mini: ssh mini "$RWBIN threads mode off"):
+rw threads mode off            # removes the override, stops this host's client and loop, removes feed.json
+rw threads mode                # expect mode: off, source: config
+pgrep -fl 'rwthreads.py' ; echo "exit $?"                              # expect no rows, exit 1
 rw threads whoami; echo "exit $?"                                      # expect 7
-tmux source-file ~/.config/tmux/tmux.conf   # threads-launch.sh removes a stale feed.json outside shadow
 test ! -e "$STATE/feed.json" && echo "feed removed"
-git update-index --no-skip-worktree tmux/local-plugins/tmux-remote-workspaces/config.json
-git checkout -- tmux/local-plugins/tmux-remote-workspaces/config.json  # back to the tracked off config
-sleep 120; find "$STATE" -newermt '-110 seconds' -type f | head         # nothing new appears
+git status --short tmux/local-plugins/tmux-remote-workspaces/config.json   # expect nothing
+sleep 150; find "$STATE" -newermt '-140 seconds' -type f | head         # nothing new appears
 ```
 
-Pass: no `client`, `mirror-loop` or `watchman` v2 process on either host; every
+Pass: no `client` or `mirror-loop` v2 process on either host; every
 `rw threads` command exits 7; nothing under the state directory changes after
 the processes stop; the picker shows no remote-thread rows; `rw status`,
 `rw handoff` and `rw handback` behave as before P2. The v2 state directory can

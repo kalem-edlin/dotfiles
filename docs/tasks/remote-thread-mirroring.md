@@ -1,6 +1,6 @@
 # Remote thread mirroring and control
 
-Status: design accepted. P0 and P1 are built in shadow mode (2026-11-22, contract below). P2 is built in shadow mode with its automated proofs passing (2026-11-25, "P2 build outcomes" at the end); its real-host drills are still pending. The 2026-11-24 revision (heavy roots, shared control plane) is accepted and amends P2 to P4. Everything stays behind the `thread_mirroring.mode` flag with current `rw` behavior as the default until the prototype passes the validation phases below.
+Status: design accepted. P0 and P1 are built in shadow mode (2026-11-22, contract below). P2 is built in shadow mode with its automated proofs passing (2026-11-25, "P2 build outcomes" at the end); its real-host drills are still pending. The 2026-11-28 revision (event-driven sync, `rw threads mode`, wake-up registrations, end of file) replaces its timed passes. The 2026-11-24 revision (heavy roots, shared control plane) is accepted and amends P2 to P4. Everything stays behind the `thread_mirroring.mode` flag with current `rw` behavior as the default until the prototype passes the validation phases below.
 
 Related current-system documentation:
 
@@ -31,7 +31,7 @@ The system must:
 
 - No dependency, build-output, DerivedData, or cache mirroring.
 - No zero-loss guarantee after abrupt sleep, power loss, or network loss.
-- No built-in Grok Bot routing, webhook client, ntfy client, or caller-tag interpretation.
+- No built-in Grok Bot routing, webhook client, ntfy client, or caller-tag interpretation in the core. The core stores and hands over opaque wake-up registrations (D20); delivery belongs to the `on_status` command, and the shipped `hooks/on-status-webhook` is such a command, replaceable without touching the core (revision 2026-11-28).
 - No per-thread executable hooks.
 - No live polling or streaming of partial assistant output while a thread is Working.
 - No replacement of provider transcript formats with a new conversation format.
@@ -55,9 +55,9 @@ A process validates its epoch before starting another agent turn. A turn already
 
 ### D3 Accept bounded, non-blocking loss windows
 
-Conversation mirrors may be up to 10 seconds behind. Source mirrors may be up to 30 seconds behind. Mirroring, status publication, and hooks never block the agent loop.
+Mirroring is event-driven (amended 2026-11-28, I34). A conversation generation is promoted within 10 seconds and a source generation within 30 seconds of the committed status event that triggers it (a turn start or end), and a handoff or take mirrors before control moves. A change made outside any turn is promoted within the safety interval (`safety_pass_seconds`, 120) plus one pass, about 2.5 minutes. Mirroring, status publication, and hooks never block the agent loop.
 
-A best-effort sleep notification may start one bounded mirror pass, but must not delay sleep. Reconciliation runs after wake. An abrupt loss may omit the last accepted window.
+A best-effort sleep notification may start one bounded mirror pass, but must not delay sleep. Reconciliation runs after wake. An abrupt loss may omit the work since the last turn boundary or safety pass.
 
 ### D4 Archive conversations once, then maintain the hot set
 
@@ -107,11 +107,14 @@ Add this configuration under `tmux/local-plugins/tmux-remote-workspaces/config.j
     "mode": "off",
     "authority": "mini",
     "recent_days": 30,
-    "on_status": null,
-    "on_status_timeout_seconds": 5
+    "on_status": ["hooks/on-status-webhook"],
+    "on_status_timeout_seconds": 5,
+    "safety_pass_seconds": 120
   }
 }
 ```
+
+(`on_status` and `safety_pass_seconds` as amended 2026-11-28; the tracked file also carries the P2 keys. A host changes its mode with `rw threads mode`, which writes a host-local override instead of editing this file: I32.)
 
 Modes:
 
@@ -137,11 +140,11 @@ Hard exclusions include:
 
 Build into staging on the destination, validate it, and atomically promote a complete generation. A half-written worktree or `.git` state must never become resumable. Dependencies and generated artifacts are rebuilt on the controlling host.
 
-Reconcile an active root at least every 30 seconds and after an idle file-change burst. A generation records its source host, thread epoch, root identity, creation time, and content fingerprint.
+Capture an active root when one of its threads commits a status event, on sleep, on handoff or take, and on the safety pass (D3, I34). A generation records its source host, thread epoch, root identity, creation time, and content fingerprint.
 
 ### Conversation generations
 
-Snapshot active Claude and Pi conversations through their provider adapters at least every 10 seconds. Store neutral archive metadata separately from the provider files. Materialize a host-specific provider session only during resume, applying the existing home, project-slug, and cwd rewrites.
+Snapshot active Claude and Pi conversations through their provider adapters on the same triggers as sources (D3, I34). Store neutral archive metadata separately from the provider files. Materialize a host-specific provider session only during resume, applying the existing home, project-slug, and cwd rewrites.
 
 A conversation generation records the mirror thread ID, provider binding, source host, control epoch, creation time, and content fingerprint. Promotion is atomic. A generation from an old epoch may be retained for diagnosis but cannot become the current resumable generation.
 
@@ -212,6 +215,16 @@ The command runs directly on the authority. A laptop invocation transparently co
 
 A streaming consumer persists the last processed sequence, reconnects with `--after`, and deduplicates by `event_id`. A one-shot consumer may be supervised and restarted after an SSH failure with the same cursor. Neither mode requires a timed polling loop.
 
+### `rw threads subscribe` and `unsubscribe` (D20)
+
+```text
+rw threads subscribe <id>|--all --until <status>[,<status>...] --url-file <file>|-
+                     [--tag <opaque>] [--ttl <seconds>] [--after <sequence>]
+rw threads unsubscribe <subscription-id>
+```
+
+The webhook counterpart of a one-shot watch, for a consumer that cannot keep a process or an ssh connection open. It makes the same atomic check: when the thread already matches (or, with `--after`, a matching event newer than that sequence exists) it prints `{"result":"matched","event":...}` and registers nothing; otherwise it stores a registration and prints `{"result":"armed","subscription_id","thread_id","statuses","after","expires_at"}`. The URL is read from the file or stdin, one line of at most 4096 bytes without control characters, and is never echoed, put in an ssh argv or logged; a laptop relays it to the authority on stdin. Exit codes: 7 without an `on_status` hook, 44 unknown thread or subscription, 64 usage, 6 authority unreachable, 10 expired cursor, 1 at 1000 live registrations.
+
 ### `rw threads show`
 
 ```text
@@ -253,6 +266,8 @@ The hook receives every Working, Awaiting, and Done event and decides what to ig
 Apply the configured timeout, kill the hook process group on expiry, and record exit status or timeout in a private log. Run it once. Do not retry, delay later journal commits, or mark the thread operation failed. A consumer that needs recovery reconnects through a streaming or one-shot `rw threads watch`; it does not need to poll.
 
 This behavior works while the laptop is offline because the authority owns both the journal and hook. If an event originated on an offline laptop and has not reached the authority, no authority-side wake can occur until connectivity returns.
+
+When wake-up registrations (D20) match the event, the payload is the event plus `subscriptions: [{subscription_id, target, tag}]`; the hook delivers to each target. The tracked config ships `["hooks/on-status-webhook"]` (a relative argv[0] containing a slash resolves beside `config.json`, I33), which POSTs to http(s) targets and ignores events without registrations.
 
 ## Handoff sequence
 
@@ -318,7 +333,7 @@ Proof:
 - dependencies, outputs, DerivedData, caches, and v2 staging are absent;
 - killing a mirror mid-write leaves the previous complete generation resumable;
 - Claude and Pi materialize on the other host with correct cwd and provider paths;
-- measured shadow lag meets the 10-second conversation and 30-second source windows under normal connectivity;
+- measured shadow lag meets D3's bounds under normal connectivity: 10 seconds (conversation) and 30 seconds (source) from the triggering status event, and the safety interval plus one pass for out-of-turn changes;
 - sleep, wake, SSH loss, authority reboot, and laptop-offline drills reconcile without split brain; and
 - retention removes only eligible mirror data while pins survive.
 
@@ -664,7 +679,7 @@ Built from `docs/tasks/remote-thread-mirroring-p2-plan.md` on branch `feat/remot
 | `libexec/threads/mirror_rules.py` | `mirror-ignore` parsing, section selection, git's own ignore engine, scan, size cap, notice, `never_mirror` eligibility, the future `take` refusal predicate |
 | `libexec/threads/mirror_source.py` | Portable git/plain source capture, nested submodule units, validation by reconstruction, pull packer, sandbox materialization |
 | `libexec/threads/mirror_conv.py` | Adapter enumeration, one-time neutral archive seed, hot conversation generations, sandbox materialization |
-| `libexec/threads/mirror_loop.py` | The per-host mirror loop (10/30 s deadlines, Watchman settle), pulls, archive chunks, retention |
+| `libexec/threads/mirror_loop.py` | The per-host mirror loop (event-driven since 2026-11-28, I34; originally 10/30 s deadlines and Watchman settle), pulls, archive chunks, retention |
 | `libexec/threads/control_plane.py` | `rw threads list`, the control revision, `watch --control --host laptop`, the laptop client and `feed.json` |
 | `scripts/threads-launch.sh` | Plugin launch of the client and the mirror loop, shadow only |
 | `mirror-ignore` | D9 manifest |
@@ -684,9 +699,9 @@ Built from `docs/tasks/remote-thread-mirroring-p2-plan.md` on branch `feat/remot
 - I25 `Store.save_thread` bumps `authority/control-revision`, which wakes only `authority/control-waiters/`. A heartbeat writes `hosts/laptop.json` without a bump; the client refreshes `feed.json`'s `confirmed_at` on every heartbeat it sends, so the picker can mark a feed stale.
 - I26 Retention: outside retention a conversation or root keeps only its current generation; a retained one (working, recent, pinned, or a root with a pinned thread) keeps its current generation and the one before it. A base generation is not a dependency (complete `tree.json`, objects kept while any kept tree lists them, commits reachable from the kept generation's own refs). Objects younger than 600 s are never pruned, since a promotion may be about to reference them.
 - I27 Picker: `ctrl-v` (or `C-a v`) views a remote-thread row, because bare letters type into the picker's query (D104); `enter` and `C-a T` do nothing on such a row. The view popup opens after the picker exits, since tmux draws one popup per client. Duplicate suppression is recorded as D113 in `docs/tmux-agent-sessions.md`.
-- I28 Watchman: one persistent `watchman -j` subscription process per locally controlled root with `settle`; the periodic pass always remains and covers a missing or failing Watchman.
+- I28 (superseded 2026-11-28 by I34: Watchman removed) Watchman: one persistent `watchman -j` subscription process per locally controlled root with `settle`; the periodic pass always remains and covers a missing or failing Watchman.
 - I29 The archive seed reads each enumerated provider file directly with the stat/hash/copy/stat/hash check instead of `export`. A partial tail older than an hour is skipped rather than deferring the completion marker forever.
-- I30 The mirror loop's default passes run every 8 s (conversations) and 25 s (sources). The sandbox lag run with 10 s and 30 s passes measured a conversation maximum of 10.37 s: a pass that starts at the deadline still needs its capture and push. D3's 10 s and 30 s are bounds on promotion lag, so the schedule leaves room under them.
+- I30 (superseded 2026-11-28 by I34) The mirror loop's default passes run every 8 s (conversations) and 25 s (sources). The sandbox lag run with 10 s and 30 s passes measured a conversation maximum of 10.37 s: a pass that starts at the deadline still needs its capture and push. D3's 10 s and 30 s are bounds on promotion lag, so the schedule leaves room under them.
 - I31 Outside `shadow`, `scripts/threads-launch.sh` removes a `feed.json` left from an earlier shadow period (and nothing else), so a rollback to `off` does not leave stale remote-thread rows in the picker.
 
 ### Findings and outcomes
@@ -700,6 +715,42 @@ Built from `docs/tasks/remote-thread-mirroring-p2-plan.md` on branch `feat/remot
 
 - R12 Each conversation generation is a full transcript copy (up to two per retained thread on each host). Bounded, but a large transcript costs its size again per generation.
 - R13 The archive seed opens one ssh connection per transcript, so the laptop's first seed is slow; it is resumable and runs in budgeted chunks.
-- R14 The Watchman JSON protocol path is tested only against a fake; the real-host drills must confirm it, or the periodic pass is what runs.
+- R14 (void 2026-11-28: Watchman removed, I34) The Watchman JSON protocol path is tested only against a fake; the real-host drills must confirm it, or the periodic pass is what runs.
 - R15 The picker's view popup and the `prefix e` cap rows are untested against a live tmux.
 - R16 The mirror loop and client start from the tmux plugin. The authority runs its loop only while its tmux server runs (F9: the mini's server was not running), so the archive seed and authority-side mirroring wait for it.
+
+## Revision 2026-11-28: event-driven sync, `rw threads mode`, wake-up registrations
+
+Goal (from the brief): merge and run shadow on both Macs, and let any Grok Bot agent drive focus work through the always-on mini with the laptop asleep, woken exactly when a thread reaches awaiting or done, with no polling and no token cost while waiting. Kalem's decisions, condensed: (1) sync when a turn ends, on laptop sleep (never delaying it), on handoff/take, plus a safety pass about every 2 minutes, replacing the 8 s / 25 s loop; conversations may sync more often if resume quality needs it, decided on evidence; (2) `rw threads mode off|shadow|control` turns mirroring on or off without editing tracked config; (3) agents register webhook wake-ups for a thread's or all threads' awaiting/done events, delivered by the one global hook, with the core storing only opaque registrations; (4) the focus-agents skill waits by `subscribe` or a background `watch`, never by polling.
+
+### Decisions
+
+- I32 Mode override. `rw threads mode` shows `mode`, `source` (`override` or `config`) and the `config.json` value (`--json` also gives both paths). `rw threads mode off|shadow` writes the host-local file `$STATE/mode` (0600, the state directory 0700), or removes it when `config.json` already names that mode, so the tracked default leaves nothing behind. It then runs `scripts/threads-launch.sh`, and `off` also sends SIGTERM to this host's client and mirror loop (a pid is signalled only when its command line names `rwthreads.py`). It prints a reminder to set the other host. `control` is refused with exit 7 (P3, not built), and so is any change away from a `control` mode, because leaving control needs the safe rollback first. The override wins in `rwthreads.py`, `scripts/threads-mode.sh` (used by the launcher and `rw-handoff.sh`), and both publisher taps; an invalid override word is ignored everywhere and the config decides. This replaces the runbook's skip-worktree edit: no git index state, it survives `git pull`, and removing the state directory returns the host to the tracked mode. Kalem asked to respect the skip-worktree approach; the override file does the same job (tracked config stays `off`, nothing to commit by accident) with less to undo, and a host-local `on_status` other than the shipped one is the only case that still needs skip-worktree.
+- I33 A relative `on_status` argv[0] that contains a slash resolves beside `config.json` (so `hooks/on-status-webhook` works from any cwd); every argv entry must be a non-empty string.
+- I34 Event-driven mirror loop (amends D3, I28, I30). The loop blocks in `select` on a kick FIFO and the power listener and runs one pass over the union of what asked, after a 1 s coalesce window measured from the oldest request. Triggers:
+  - `status`: `process-spool` kicks the threads whose events the authority committed (turn start and turn end), on whichever host published them;
+  - `feed`: the laptop client kicks a pull-only pass when it accepts a new control revision or the first snapshot of a connection;
+  - `sleep` / `wake`: `libexec/threads/power-events.js` (JXA, NSWorkspace will-sleep and did-wake, which need no acknowledgement, so it cannot delay sleep; IOKit `IORegisterForSystemPower` was rejected because it must acknowledge and can hold sleep up to 30 s). A wall-clock jump against the monotonic clock also counts as a wake. A wake runs reconcile and a full pass; a second wake within 10 s is ignored;
+  - `handoff`: `rw-handoff.sh` starts `mirror-kick --reason handoff` detached right after the agents stop, in shadow only. P3's `take` must do the same;
+  - `safety`: a full pass every `safety_pass_seconds` (120);
+  - `retry`: after the authority was unreachable, 15 s, 30 s, then every 60 s, and at once on a feed kick.
+  A kick is a request file in `mirror-loop/kicks/` plus a FIFO poke, never a process; with no loop running the request waits for the next start. At 256 requests one overflow request asks for a full pass. `rw threads mirror-kick [--thread <id>]... [--reason <r>]` is the manual kick. `status.json` reports `triggers`, `last_trigger`, `power` and `last_pass`. The 8 s and 25 s cadences, their environment variables and Watchman are removed. Conversations and sources use the same triggers: resume happens at a turn boundary (D5, D19), which the status kick covers; a conversation generation is a full transcript copy (R12; transcripts of the last 14 days: n=341, median 1.2 MB, p90 3.8 MB, max 78 MB), so extra conversation passes would cost a full copy each for no resume gain; and the measured turn-end lag (below) left no reason for a faster conversation channel.
+- I35 Wake-up registrations (D20) are matched and consumed inside the authority lock right after the commit (`subscriptions.claim_locked`, called from `ingest_one` only when a hook is configured), and handed to the hook in the payload. Storage: `authority/subscriptions/<id>.json` (0600), fields `schema, version, subscription_id, thread_id (null for --all), statuses, after, target, tag, created_at, expires_at`. A registration fires once (deleted when claimed) or expires (`--ttl`, default 86400 s, at most 30 days; expired ones are pruned at claim and subscribe time). At most 1000 live registrations.
+- D20 Wake-up registrations. `rw threads subscribe <id>|--all --until <statuses> --url-file <file>|- [--tag <opaque>] [--ttl <s>] [--after <seq>]` and `rw threads unsubscribe <id>` (CLI section). The core stores and forwards an opaque target and tag; it never opens, parses, prints or logs the target, and it knows nothing about Grok Bot (non-goals). A subscribe makes the same atomic check as a one-shot watch, so it either returns `matched` with the event or arms a registration that cannot miss an event committed after its `after` sequence. Delivery is the hook's: the shipped `hooks/on-status-webhook` (Python 3.9 stdlib plus curl) exits at once for an event without `subscriptions`, otherwise POSTs `{thread_id, status, message (2000 characters), message_truncated, caller_tag, tag, subscription_id, event_id, sequence, root, host, occurred_at}` as JSON to each http(s) target in parallel within the hook timeout less 1.5 s. The URL reaches curl only as a config on its stdin (`curl -K -`), never in an argv, environment or log; `authority/hooks/webhook.log` (0600, rotated at 256 KiB) records `{at, event_id, subscription_id, http_code|curl_exit|error}`. No retry: a failed delivery is a lost wake, and the consumer recovers with `rw threads watch --after`. The tracked `on_status` default changes from `null` to `["hooks/on-status-webhook"]`, which is inert outside shadow and costs one short process per committed event in shadow.
+
+### Measured lag (sandbox, `tests/p2-evidence/sandbox-lag-2026-11-28-events.{md,jsonl}`)
+
+Production settings (120 s safety pass, 1 s coalesce), 25 turns: conversation promoted after the turn's awaiting event at max 1.70 s, p95 1.69 s (bound 10 s); a source marker written inside the turn at max 2.52 s over 24 counted samples (bound 30 s; one sample was promoted by a safety pass before its event and is not counted). With a 20 s safety interval and 8 samples, out-of-turn changes were promoted at max 16.79 s (conversation) and 20.30 s (source), inside the interval plus one pass. Laptop pass bodies: a one-thread status pass median 0.58 s, max 1.02 s over 101 passes; an empty pull pass 0.01 s; an unchanged full pass 0.30 s. An idle loop used no measurable CPU over 4 s.
+
+### Findings and outcomes
+
+- F15 Open, cause unknown. On 2026-11-28 around 19:29 the whole plugin `tests/` directory vanished from the worktree while the baseline suite ran (inside `test_threads_submodules.sh`), with two agents working. Neither ran a destructive command against it; it was restored with `git restore tests` and did not recur in later full runs, each checked with `git status --short tests/ | grep '^ D'`. A lead from the U1 agent: `rm` on this machine goes through a `trash` wrapper, so a sandbox cleanup that resolves a path wrongly would move it to the Trash rather than fail loudly. Check the Trash for a `tests` folder from that time before the next long run.
+- F16 Commit 18c6e12 (subscriptions) also carries the event-loop unit's Watchman-removal hunks in `tests/test_threads_core.sh` and `tests/threads_p2_lib.sh` (a pathspec commit takes the working-tree file, not a hand-staged partial). The final tree is right; only bisecting between 18c6e12 and d418c98 would see those tests without their loop.
+- F17 Open. `Brewfile`, `Brewfile.headless` and `setup/tool-parity-exceptions.txt` still list `watchman`, which nothing uses now. Left for a separate cleanup.
+
+### Risks
+
+- R17 Real sleep delivery is unverified. `power-events.js` passes a self-posted notification test, but whether macOS delivers will-sleep to an `osascript` started from the tmux server, early enough for a pass, is drill b. Without it, the wake check and the safety pass still bound the loss to work since the last turn boundary.
+- R18 A registration is consumed when claimed, so a failed or timed-out POST loses that wake. Consumers that must not miss one should pair `subscribe` with a later `watch --after`, or re-subscribe with `--after` on startup.
+- R19 Registration targets (webhook URLs, which may embed a secret) are stored at rest on the authority in 0600 files under a 0700 directory, and in the hook payload file for the hook's lifetime (deleted by `run-hook`; a SIGKILLed supervisor would leave it).
+- R20 The loop notices that its tmux server died only at its next wake-up, at most one safety interval later, so a replacement loop wakes the old one through its FIFO to take over.
