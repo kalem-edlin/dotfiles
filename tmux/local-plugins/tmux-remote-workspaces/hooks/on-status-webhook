@@ -1,0 +1,223 @@
+#!/usr/bin/python3
+"""on-status-webhook -- the shipped `thread_mirroring.on_status` command.
+
+The core runs this once per committed status event with the event JSON on
+stdin. When wake-up registrations (`rw threads subscribe`) matched the event,
+the payload also carries `subscriptions`: [{subscription_id, target, tag}].
+This command POSTs one JSON body to every http(s) target with curl. Without
+`subscriptions` it exits at once (it runs for every committed event).
+
+Secrets: the target URL is read from stdin and handed to curl only inside a
+curl config on curl's stdin (`curl -K -`). It is never in an argv, an
+environment variable, a log line or a file. The log
+(<state>/authority/hooks/webhook.log, 0600, rotated at 256 KiB) holds
+{at, event_id, subscription_id, http_code | curl_exit | error} and never the
+URL or the message. No retry: a missed wake is recovered from the journal with
+`rw threads watch`.
+
+Body (Content-Type: application/json):
+  thread_id, status, message (cut to 2000 characters), message_truncated,
+  caller_tag (the thread's), tag (the registration's), subscription_id,
+  event_id, sequence, root, host, occurred_at
+
+Python 3.9 stdlib only. Exit 0 unless the payload is unreadable.
+"""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+
+MESSAGE_CAP = 2000
+LOG_CAP = 256 * 1024
+SCHEMES = ("https://", "http://")
+DEFAULT_TIMEOUT = 5.0
+
+_cleanup = []
+
+
+def state_dir():
+    # Exactly Env.state in libexec/threads/rwthreads.py.
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    return os.environ.get("THREAD_MIRROR_STATE_DIR") or os.path.join(
+        os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state"),
+        "thread-mirror-v2",
+    )
+
+
+def hook_timeout():
+    """on_status_timeout_seconds from the same config the core reads."""
+    path = os.environ.get("TMUX_REMOTE_WORKSPACES_CONFIG") or os.path.join(
+        os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "config.json"
+    )
+    try:
+        with open(path, "rb") as f:
+            tm = json.loads(f.read().decode("utf-8", "replace")).get("thread_mirroring")
+        t = tm.get("on_status_timeout_seconds")
+        if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0:
+            return float(t)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return DEFAULT_TIMEOUT
+
+
+def now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def append_log(entries):
+    if not entries:
+        return
+    d = os.path.join(state_dir(), "authority", "hooks")
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        path = os.path.join(d, "webhook.log")
+        try:
+            if os.stat(path).st_size > LOG_CAP:
+                os.replace(path, path + ".1")
+        except OSError:
+            pass
+        data = "".join(json.dumps(e, separators=(",", ":")) + "\n" for e in entries).encode("ascii")
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def target_ok(target):
+    if not isinstance(target, str) or not target.lower().startswith(SCHEMES):
+        return False
+    return not any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in target)
+
+
+def curl_config(target):
+    # Inside double quotes curl reads \\ and \" (and \t \n \r \v) as escapes.
+    return 'url = "%s"\n' % target.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def body_of(ev, sub):
+    msg = ev.get("message")
+    cut = False
+    if isinstance(msg, str) and len(msg) > MESSAGE_CAP:
+        msg, cut = msg[:MESSAGE_CAP], True
+    tag = sub.get("tag")
+    return {
+        "thread_id": ev.get("thread_id"),
+        "status": ev.get("status"),
+        "message": msg if isinstance(msg, str) else None,
+        "message_truncated": bool(ev.get("message_truncated")) or cut,
+        "caller_tag": ev.get("caller_tag"),
+        "tag": tag if isinstance(tag, str) else None,
+        "subscription_id": sub.get("subscription_id"),
+        "event_id": ev.get("event_id"),
+        "sequence": ev.get("sequence"),
+        "root": ev.get("root"),
+        "host": ev.get("host"),
+        "occurred_at": ev.get("occurred_at"),
+    }
+
+
+def remove_files():
+    while _cleanup:
+        try:
+            os.unlink(_cleanup.pop())
+        except OSError:
+            pass
+
+
+def on_term(_sig, _frm):
+    remove_files()
+    os._exit(1)
+
+
+def main():
+    try:
+        ev = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))
+    except ValueError:
+        return 1
+    if not isinstance(ev, dict):
+        return 1
+    subs = ev.get("subscriptions")
+    if not isinstance(subs, list) or not subs:
+        return 0
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGHUP, on_term)
+
+    # Every delivery must end before the core kills this process group.
+    timeout = hook_timeout()
+    max_time = max(0.5, timeout - 1.5)
+    deadline = time.monotonic() + max_time + 0.5
+
+    log = []
+    jobs = []
+    body_dir = os.path.join(state_dir(), "authority", "hooks")
+    if not os.path.isdir(body_dir):
+        body_dir = None
+    for sub in subs:
+        if not isinstance(sub, dict):
+            continue
+        entry = {"at": now_iso(), "event_id": ev.get("event_id"),
+                 "subscription_id": sub.get("subscription_id")}
+        log.append(entry)
+        target = sub.get("target")
+        if not target_ok(target):
+            entry["error"] = "unsupported_target"
+            continue
+        try:
+            fd, body_path = tempfile.mkstemp(prefix=".webhook-body-", dir=body_dir)  # 0600
+            _cleanup.append(body_path)
+            with os.fdopen(fd, "w") as f:
+                f.write(json.dumps(body_of(ev, sub), separators=(",", ":")))
+            argv = ["curl", "-q", "-s", "--max-time", "%.2f" % max_time,
+                    "-o", "/dev/null", "-w", "%{http_code}",
+                    "-H", "Content-Type: application/json",
+                    "--data-binary", "@" + body_path, "-K", "-"]
+            proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, close_fds=True)
+        except OSError:
+            entry["error"] = "curl_unavailable"
+            continue
+        try:
+            proc.stdin.write(curl_config(target).encode("utf-8"))
+            proc.stdin.close()
+        except OSError:
+            pass
+        proc.stdin = None  # closed: keeps communicate() from flushing it
+        jobs.append((entry, proc))
+
+    for entry, proc in jobs:
+        try:
+            out, _ = proc.communicate(timeout=max(0.1, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            entry["error"] = "timeout"
+            continue
+        except Exception:  # noqa: BLE001
+            entry["error"] = "internal"
+            continue
+        if proc.returncode != 0:
+            entry["curl_exit"] = proc.returncode
+        else:
+            try:
+                entry["http_code"] = int(out.decode("ascii", "replace").strip())
+            except ValueError:
+                entry["error"] = "bad_http_code"
+    remove_files()
+    append_log(log)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        code = main()
+    finally:
+        remove_files()
+    sys.exit(code)

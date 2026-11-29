@@ -154,6 +154,9 @@ func (f *fakeActions) WorktreeEnvRefresh(root string, here bool) (state.WTEnvRes
 	f.calls = append(f.calls, call)
 	return f.wtEnv, f.wtErr("env-refresh")
 }
+func (f *fakeActions) ViewThread(id string) error {
+	return f.rec("view-thread %s", id)
+}
 func (f *fakeActions) SaveLayout() error {
 	f.calls = append(f.calls, "save")
 	return f.saveErr

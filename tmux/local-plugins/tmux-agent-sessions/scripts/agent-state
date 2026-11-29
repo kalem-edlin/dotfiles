@@ -43,6 +43,56 @@ JQ="$(command -v jq || true)"
 input="$(cat)"
 now="$(date +%s)"
 
+# Thread-mirroring tap (docs/tasks/remote-thread-mirroring.md, I6). Only in
+# thread_mirroring.mode "shadow"; any other state of the config is a no-op that
+# forks nothing. Everything below the tap is unchanged by it.
+rw_threads_tap() {
+  local plugin cfg='' re state spool name tmp at runtime mode=''
+  plugin="${RW_THREADS_PLUGIN_DIR:-${BASH_SOURCE[0]%/*}/../../tmux-remote-workspaces}"
+  state="${THREAD_MIRROR_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/thread-mirror-v2}"
+  # Builtins only (bash 3.2 safe). A valid `rw threads mode` override (I32)
+  # wins; else match the mode inside config.json's thread_mirroring object.
+  [ ! -f "$state/mode" ] || IFS= read -r mode <"$state/mode" || :
+  case "$mode" in
+    shadow) ;;
+    off | control) return 0 ;;
+    *)
+      IFS= read -rd '' cfg <"${TMUX_REMOTE_WORKSPACES_CONFIG:-$plugin/config.json}" || :
+      re='"thread_mirroring"[[:space:]]*:[[:space:]]*\{[^{}]*"mode"[[:space:]]*:[[:space:]]*"shadow"'
+      [[ $cfg =~ $re ]] || return 0
+      ;;
+  esac
+  case "$event" in
+    SessionStart | UserPromptSubmit | Notification | Stop) ;;
+    # Every tool call fires these; only AskUserQuestion matters to I7.
+    PreToolUse | PostToolUse)
+      re='"tool_name"[[:space:]]*:[[:space:]]*"AskUserQuestion"'
+      [[ $input =~ $re ]] || return 0
+      ;;
+    *) return 0 ;;
+  esac
+  re='^[[:space:]]*\{'
+  [[ $input =~ $re ]] || return 0
+
+  umask 077
+  spool="$state/spool"
+  [ -d "$spool" ] || mkdir -p "$spool" || return 0
+  at="${EPOCHREALTIME:-$now}"
+  at="${at/,/.}"
+  name="$at-$$-$RANDOM.raw"
+  tmp="$spool/.$name.tmp"
+  # The synchronous write preserves hook order; mv publishes it whole.
+  printf '{"kind":"claude-hook","event":"%s","at":"%s","hook":%s}\n' "$event" "$at" "$input" >"$tmp" || return 0
+  mv -f "$tmp" "$spool/$name" || return 0
+  runtime="$plugin/libexec/threads/rwthreads.py"
+  if [ -x "$runtime" ]; then
+    "$runtime" process-spool </dev/null >/dev/null 2>&1 &
+    disown $! 2>/dev/null || :
+  fi
+  return 0
+}
+rw_threads_tap
+
 # Reads "#{pane_id} #{pid} <extra>" and validates pane and server identity.
 # Sets REPLY to the expansion of <extra>.
 pane_read() {

@@ -21,6 +21,8 @@ var (
 	rwLog    string
 	rwCmdLog string // the rw dispatcher shim (rw open, rw forget)
 	rwState  string // TMUX_REMOTE_WORKSPACES_STATE_DIR
+	feedDir  string // THREAD_MIRROR_STATE_DIR, where feed.json lives
+	spyLog   string // the ssh and watchman shims: any call is a failure of the no-process rule
 	memLog   string
 	wtLog    string
 	saveLog  string
@@ -63,6 +65,8 @@ func setupHarness(tmp string) error {
 	rwLog = filepath.Join(tmp, "rw.log")
 	rwCmdLog = filepath.Join(tmp, "rw-cmd.log")
 	rwState = filepath.Join(tmp, "rw-state")
+	feedDir = filepath.Join(tmp, "thread-mirror-state")
+	spyLog = filepath.Join(tmp, "spy.log")
 	memLog = filepath.Join(tmp, "mem.log")
 	wtLog = filepath.Join(tmp, "wt.log")
 	saveLog = filepath.Join(tmp, "save.log")
@@ -77,6 +81,12 @@ func setupHarness(tmp string) error {
 	shimSave = filepath.Join(bin, "resurrect_save.sh")
 	shimRWCmd := filepath.Join(bin, "rw")
 	shims := map[string]string{
+		// ssh, watchman, rwthreads.py and a python3 launcher: nothing may
+		// call them while rows load (W8, P2-P14); each logs its name.
+		filepath.Join(bin, "ssh"):          "printf 'ssh\\n' >>'" + spyLog + "'\nexit 1\n",
+		filepath.Join(bin, "watchman"):     "printf 'watchman\\n' >>'" + spyLog + "'\nexit 1\n",
+		filepath.Join(bin, "rwthreads.py"): "printf 'rwthreads.py\\n' >>'" + spyLog + "'\nexit 1\n",
+		filepath.Join(bin, "python3"):      "printf 'python3\\n' >>'" + spyLog + "'\nexit 1\n",
 		shimTmux: logArgs(tmuxLog) + fmt.Sprintf(
 			"if [ -f '%[1]s/fail-'\"$1\" ]; then /bin/cat '%[1]s/fail-'\"$1\" >&2; exit 1; fi\n"+
 				"if [ -f '%[1]s/out-'\"$1\" ]; then /bin/cat '%[1]s/out-'\"$1\"; fi\n"+
@@ -137,6 +147,11 @@ func setupHarness(tmp string) error {
 	// rw's records are read from a scratch state dir, never the user's.
 	os.Unsetenv("XDG_STATE_HOME")
 	os.Setenv("TMUX_REMOTE_WORKSPACES_STATE_DIR", rwState)
+	// The thread feed is read from a scratch dir, never the user's.
+	os.Setenv("THREAD_MIRROR_STATE_DIR", feedDir)
+	if feedStateDir() != feedDir {
+		return fmt.Errorf("feed state dir %q", feedStateDir())
+	}
 	if rwBinary() != shimRWCmd || rwStateDir() != rwState {
 		return fmt.Errorf("rw resolves to %q, state dir %q", rwBinary(), rwStateDir())
 	}
@@ -168,7 +183,8 @@ func reset(t *testing.T) {
 		os.Remove(filepath.Join(fakeDir, e.Name()))
 	}
 	os.RemoveAll(rwState)
-	for _, f := range []string{tmuxLog, rwLog, rwCmdLog, rwCmdLog + ".env", memLog, wtLog, saveLog} {
+	os.RemoveAll(feedDir)
+	for _, f := range []string{spyLog, tmuxLog, rwLog, rwCmdLog, rwCmdLog + ".env", memLog, wtLog, saveLog} {
 		if err := os.WriteFile(f, nil, 0o644); err != nil {
 			t.Fatal(err)
 		}

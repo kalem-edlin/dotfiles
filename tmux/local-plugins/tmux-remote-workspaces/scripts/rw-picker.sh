@@ -59,8 +59,18 @@
 # line read as if a soft switch moved every pane too (2026-11-20).
 # Choosing a row is the confirmation; there is no y/n. Esc moves nothing.
 #
-# The picker runs only `rw switch`, `rw bg handoff` and `rw bg handback`
-# (CS5); it never creates endpoints itself. Transfers run in the BACKGROUND
+# Thread mirroring (docs/tasks/remote-thread-mirroring.md D10, P2 W8): when
+# the pane's root has a thread whose row in the laptop client's feed.json
+# carries the first_generation_over_cap error (one jq read of the file, no
+# ssh, no config; no feed file means thread mirroring is off), two more rows
+# close the menu: `first mirror refused: <size>, over the <cap> cap` with
+# the three largest contributors (choosing it lists all ten, no action) and
+# `mirror anyway, allow this size once`, whose only action is
+# `rw threads mirror-now <id> --allow-size`. That records the confirmation;
+# it never hands off, hands back or moves ownership.
+#
+# The picker runs only `rw switch`, `rw bg handoff`, `rw bg handback` and
+# that one `rw threads mirror-now` (CS5); it never creates endpoints itself. Transfers run in the BACKGROUND
 # (libexec/rw-bg): once chosen, rw bg checks the root and returns, and the
 # popup closes at once. Progress shows in the status line (@rw-transfer
 # chip) and display-message; a conflict or failure opens its dialog from the
@@ -267,7 +277,122 @@ rw_pick_context() {
       [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && P_AGENT="$kind"
     fi
   fi
+  rw_pick_cap_context
   return 0
+}
+
+# --- First-generation size cap (thread mirroring D10, P2-P11) -------------------
+
+# rw_pick_feed_file -- the laptop client's thread feed, where rwthreads.py's
+# Env puts it: THREAD_MIRROR_STATE_DIR, else $XDG_STATE_HOME (or
+# ~/.local/state)/thread-mirror-v2.
+rw_pick_feed_file() {
+  local d="${THREAD_MIRROR_STATE_DIR:-}"
+  [ -n "$d" ] || d="${XDG_STATE_HOME:-$HOME/.local/state}/thread-mirror-v2"
+  printf '%s/feed.json\n' "$d"
+}
+
+# rw_pick_human <bytes> -- 1.5 GiB, 300 MiB, 12 KiB, 7 B.
+rw_pick_human() {
+  awk -v b="${1:-0}" 'BEGIN {
+    if (b >= 1073741824) printf "%.1f GiB\n", b / 1073741824
+    else if (b >= 1048576) printf "%.0f MiB\n", b / 1048576
+    else if (b >= 1024) printf "%.0f KiB\n", b / 1024
+    else printf "%d B\n", b }'
+}
+
+# rw_pick_cap_context -- when the pane's root has a thread whose feed row
+# carries the first_generation_over_cap error, sets:
+#   P_CAP_ID P_CAP_BYTES P_CAP_CAP P_CAP_LIST (the contributors, one
+#   "<path><TAB><bytes>" per line, at most ten, largest first as the feed
+#   gives them)
+# otherwise leaves P_CAP_ID empty. One jq read of the feed file: no ssh, no
+# rw, no config. A missing, unreadable or foreign feed (thread mirroring
+# off) sets nothing. Control characters in a path are replaced, since the
+# text reaches a terminal.
+rw_pick_cap_context() {
+  local feed rel out first
+  P_CAP_ID="" P_CAP_BYTES=0 P_CAP_CAP=0 P_CAP_LIST=""
+  [ -n "${P_ROOT:-}" ] || return 0
+  feed="$(rw_pick_feed_file)"
+  [ -f "$feed" ] || return 0
+  rel="$(rw_root_rel "$P_ROOT" 2>/dev/null)" || return 0
+  out="$(jq -r --arg rel "$rel" '
+    if (type == "object" and .schema == "thread-mirror-v2/feed" and .version == 1 and (.threads | type) == "array") then
+      ([.threads[] | select(type == "object" and .root == $rel and (.thread_id | type) == "string"
+                            and (.error | type) == "object" and .error.code == "first_generation_over_cap")] | first // empty)
+      | ([.thread_id, ((.error.details.bytes // 0) | floor | tostring), ((.error.details.cap // 0) | floor | tostring)] | @tsv),
+        (((.error.details.contributors // []) | .[0:10])[] | select(type == "object")
+          | ["C", ((.path // "") | tostring | gsub("[\u0001-\u001f\u007f]"; "?") | if . == "" then "(root)" else . end),
+              ((.bytes // 0) | floor | tostring)] | @tsv)
+    else empty end' "$feed" 2>/dev/null)" || return 0
+  [ -n "$out" ] || return 0
+  first="$(printf '%s\n' "$out" | head -n1)"
+  IFS=$'\t' read -r P_CAP_ID P_CAP_BYTES P_CAP_CAP <<<"$first"
+  # The id ends up in a row key and an rw argv: a plain thread id only.
+  if ! [[ "$P_CAP_ID" =~ ^[0-9A-Za-z][0-9A-Za-z._-]{0,127}$ ]]; then
+    P_CAP_ID="" P_CAP_BYTES=0 P_CAP_CAP=0
+    return 0
+  fi
+  case "$P_CAP_BYTES$P_CAP_CAP" in
+    *[!0-9]*)
+      P_CAP_ID="" P_CAP_BYTES=0 P_CAP_CAP=0
+      return 0
+      ;;
+  esac
+  P_CAP_LIST="$(printf '%s\n' "$out" | tail -n +2 | awk -F '\t' '$1 == "C" { print $2 "\t" $3 }')"
+  return 0
+}
+
+# rw_pick_cap_top <n> -- the first n contributors as "path size, path size".
+rw_pick_cap_top() {
+  local n="$1" path bytes out="" i=0
+  while IFS=$'\t' read -r path bytes; do
+    [ -n "$path" ] || continue
+    i=$((i + 1))
+    [ "$i" -le "$n" ] || break
+    out="${out:+$out, }$path $(rw_pick_human "$bytes")"
+  done <<<"$P_CAP_LIST"
+  printf '%s\n' "$out"
+}
+
+# rw_pick_cap_rows -- two rows when the pane's root has a thread over the
+# first-generation cap: the refusal (size, over the cap, the largest
+# contributors; choosing it lists them all) and the confirmation, whose only
+# action is `rw threads mirror-now <id> --allow-size`. Machine form like
+# rw_pick_rows.
+rw_pick_cap_rows() {
+  [ -n "${P_CAP_ID:-}" ] || return 0
+  local top
+  top="$(rw_pick_cap_top 3)"
+  printf 'capinfo:%s\tnone\tfirst mirror refused: %s, over the %s cap\t%s\n' \
+    "$P_CAP_ID" "$(rw_pick_human "$P_CAP_BYTES")" "$(rw_pick_human "$P_CAP_CAP")" "${top:+largest: $top}"
+  printf 'capallow:%s\tnone\tmirror anyway, allow this size once\t%s\n' "$P_CAP_ID" "rw threads mirror-now $P_CAP_ID --allow-size"
+}
+
+# rw_pick_cap_notice -- the whole refusal: every contributor the feed lists,
+# and the usual fix. No action.
+rw_pick_cap_notice() {
+  local path bytes list=""
+  while IFS=$'\t' read -r path bytes; do
+    [ -n "$path" ] || continue
+    list="$list"$'\n'"  $(rw_pick_human "$bytes")  $path"
+  done <<<"$P_CAP_LIST"
+  rw_pick_notice "First mirror refused" "$(printf 'The first generation of this root is %s, over the %s cap. Largest contributors:%s\n\nUsually a mirror-ignore line for the biggest one is the fix; the next row mirrors it anyway.' \
+    "$(rw_pick_human "$P_CAP_BYTES")" "$(rw_pick_human "$P_CAP_CAP")" "$list")"
+}
+
+# rw_pick_mirror_now <thread id> -- records the size confirmation:
+# `rw threads mirror-now <id> --allow-size`. Never a hand-off, never an
+# ownership change. A failure is held open as a dialog.
+rw_pick_mirror_now() {
+  local id="$1" out status
+  out="$(env -u TMUX_PANE "$RW_BIN" threads mirror-now "$id" --allow-size </dev/null 2>&1)"
+  status=$?
+  [ "$status" -eq 0 ] && exit 0
+  rw_pick_failure_dialog "rw threads mirror-now" "$(printf '%s\n' "$out" | grep -v '^$' | tail -n 1 | sed 's/^rw: //')" \
+    "nothing was recorded; run 'rw threads mirror-now $id --allow-size' from a shell to see its output"
+  exit "$status"
 }
 
 # --- The menu -----------------------------------------------------------------
@@ -341,6 +466,7 @@ rw_pick_rows() {
     case "${keys[$i]}" in switch:local | handback | release) ;; switch:* | handoff:*) status=pending ;; esac
     printf '%s\t%s\t%s\t%s\n' "${keys[$i]}" "$status" "${labels[$i]}" "${notes[$i]}"
   done
+  rw_pick_cap_rows
 }
 
 # rw_pick_render -- machine rows on stdin -> the rows fzf shows (--ansi):
@@ -457,6 +583,12 @@ rw_pick_describe() {
       else
         printf 'moves this pane and the files back to this machine\n'
       fi
+      ;;
+    capinfo:*)
+      printf 'refused: nothing was mirrored; choose it to list every contributor\n'
+      ;;
+    capallow:*)
+      printf 'records the size confirmation only; no hand-off, no ownership change\n'
       ;;
     handoff:*)
       if [ "$n" -gt 1 ]; then
@@ -654,6 +786,8 @@ pick() {
     handback) rw_pick_bg handback --pane "$P_PANE" --root "$P_ROOT" ;;
     handoff:*) rw_pick_bg handoff --worker "${key#handoff:}" --pane "$P_PANE" --root "$P_ROOT" ;;
     release) rw_pick_switch local --force ;;
+    capinfo:*) [ "${key#capinfo:}" = "$P_CAP_ID" ] && rw_pick_cap_notice ;;
+    capallow:*) [ "${key#capallow:}" = "$P_CAP_ID" ] && rw_pick_mirror_now "$P_CAP_ID" ;;
   esac
   exit 0
 }

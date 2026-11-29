@@ -273,6 +273,104 @@ func rowBefore(a, b Row) bool {
 	return a.Recency() < b.Recency()
 }
 
+// RemoteThread is one agent thread another host controls, read from the
+// laptop client's feed.json (thread-mirror-v2, D14). It has no pane on this
+// server: the row is an inspection row. Only a view is offered in P2; take
+// and attach are P3 (D15, D17). It is a Row so the list can hold it, but it
+// never counts as a session: it has no members and is never the current row.
+type RemoteThread struct {
+	ID         string // thread_id, the row's stable id
+	Provider   string // "claude" or "pi"
+	Root       string // home-relative root as the feed gives it, "" when none
+	RootID     string
+	Controller string // host alias that runs the agent
+	// Status is the canonical thread status as a picker State (Working,
+	// Awaiting, Done), StateNone when the thread has none yet. StateAt is
+	// the epoch second it began: the feed's status_age_seconds counted back
+	// from when the client received it, so the age shown grows by the time
+	// since then (a stale feed does not look fresh).
+	Status         State
+	StateAt        int64
+	LastActivityAt int64 // epoch seconds, 0 unknown
+	Pinned         bool
+	RootPinned     bool
+	Pending        string // "" none; else the pending record's kind, or "pending"
+	ErrorCode      string // the thread's error code, "" none
+	// Generation facts: whether a complete source and conversation
+	// generation exist (D14).
+	SourceReady       bool
+	ConversationReady bool
+	StatusOnly        bool // the root never mirrors (never_mirror, D12)
+	// Worktree is the local worktree holding the thread's root, nil for a
+	// bare row (the root does not exist here).
+	Worktree *Worktree
+	// Stale: the feed's confirmed_at is older than two heartbeats, so the
+	// facts above may be out of date. Every thread row carries it.
+	Stale bool
+	// FeedAge is seconds since the feed was last confirmed, at Snapshot.Now.
+	FeedAge int64
+}
+
+func (r *RemoteThread) RowID() string    { return "thread:" + r.ID }
+func (r *RemoteThread) Members() []*Pane { return nil }
+func (r *RemoteThread) IsCurrent() bool  { return false }
+func (r *RemoteThread) Recency() int64   { return r.LastActivityAt }
+
+// Label is the text a query matches and the row shows: provider, the id's
+// first eight characters and the root.
+func (r *RemoteThread) Label() string {
+	id := r.ID
+	if len(id) > 8 {
+		id = id[:8]
+	}
+	l := r.Provider + " " + id
+	if r.Root != "" {
+		l += " " + r.Root
+	}
+	return l
+}
+
+// FeedInfo is the facts of the feed file one snapshot read.
+type FeedInfo struct {
+	Revision         int64
+	ReceivedAt       int64 // epoch seconds, 0 unknown
+	ConfirmedAt      int64 // epoch seconds, 0 unknown
+	HeartbeatSeconds int64
+	Stale            bool
+}
+
+// WithThreads puts remote-thread rows into the list rows: a thread whose
+// root has a local worktree goes directly under that worktree's row, the
+// rest (bare rows) go to the top, oldest first like the list itself.
+// threads is in display order (oldest first); the order of rows is kept.
+func WithThreads(rows []Row, threads []*RemoteThread) []Row {
+	if len(threads) == 0 {
+		return rows
+	}
+	under := map[*Worktree][]*RemoteThread{}
+	var bare []*RemoteThread
+	for _, t := range threads {
+		if t.Worktree != nil {
+			under[t.Worktree] = append(under[t.Worktree], t)
+		} else {
+			bare = append(bare, t)
+		}
+	}
+	out := make([]Row, 0, len(rows)+len(threads))
+	for _, t := range bare {
+		out = append(out, t)
+	}
+	for _, r := range rows {
+		out = append(out, r)
+		if w, ok := r.(*Worktree); ok {
+			for _, t := range under[w] {
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}
+
 // Snapshot is one read of the server: one tmux call and one pane-mem call.
 type Snapshot struct {
 	CurrentID   string // session id of the invoking client, "" if unknown
@@ -284,7 +382,12 @@ type Snapshot struct {
 	// Worktrees is every discovered worktree in display order, sorted as
 	// Sessions are, the current session's worktree last.
 	Worktrees []*Worktree
-	Now       int64 // epoch seconds when the snapshot was read, for ages
+	// Threads are the remote threads the feed file lists that have no pane
+	// here, oldest activity first; Feed is nil when there is no valid feed
+	// (thread mirroring off, or the file missing or unreadable).
+	Threads []*RemoteThread
+	Feed    *FeedInfo
+	Now     int64 // epoch seconds when the snapshot was read, for ages
 }
 
 // Actions performs the picker's tmux side effects. The model calls it
@@ -346,6 +449,11 @@ type Actions interface {
 	// With here the worktree at root is the source instead, copied as it
 	// is to every other worktree, main included, and nothing is pulled.
 	WorktreeEnvRefresh(root string, here bool) (WTEnvResult, error)
+	// ViewThread opens `rw threads show <id>` in a tmux popup once the
+	// picker has closed (a popup from inside the picker's own popup is a
+	// no-op). Only a keypress calls it; loading rows never does. It
+	// changes nothing: no take, no attach, no session.
+	ViewThread(id string) error
 	// SaveLayout starts a verified resurrect save in the background,
 	// detached, and does not wait for it.
 	SaveLayout() error

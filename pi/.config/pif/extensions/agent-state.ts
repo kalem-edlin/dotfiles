@@ -21,8 +21,10 @@
 // Running non-service background shells (shells.ts) hold Working the same
 // way, without a pane option of their own.
 
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
 
 const VISIBLE = "#{&&:#{pane_active},#{&&:#{window_active},#{session_attached}}}";
@@ -268,6 +270,85 @@ function cleanTitle(reply: string): string {
   return sanitize(bare, 60);
 }
 
+// Thread-mirroring tap (docs/tasks/remote-thread-mirroring.md, I6). Active only
+// in thread_mirroring.mode "shadow", read per event; any error means off. It
+// writes one raw record into the spool, then starts the runtime detached. It
+// never touches pane state and never throws.
+type MirrorStatus = "bind" | "working" | "awaiting" | "done";
+
+function mirrorPlugin(): string {
+  return (
+    process.env.RW_THREADS_PLUGIN_DIR ||
+    path.join(process.env.HOME || "", ".config/tmux/local-plugins/tmux-remote-workspaces")
+  );
+}
+
+function mirrorState(): string {
+  return (
+    process.env.THREAD_MIRROR_STATE_DIR ||
+    path.join(process.env.XDG_STATE_HOME || path.join(process.env.HOME || "", ".local/state"), "thread-mirror-v2")
+  );
+}
+
+// A valid `rw threads mode` override (I32) wins over config.json.
+function mirrorShadow(plugin: string): boolean {
+  try {
+    const override = path.join(mirrorState(), "mode");
+    if (fs.existsSync(override)) {
+      const word = fs.readFileSync(override, "utf8").trim();
+      if (word === "shadow" || word === "off" || word === "control") return word === "shadow";
+    }
+    const file = process.env.TMUX_REMOTE_WORKSPACES_CONFIG || path.join(plugin, "config.json");
+    return JSON.parse(fs.readFileSync(file, "utf8"))?.thread_mirroring?.mode === "shadow";
+  } catch {
+    return false;
+  }
+}
+
+// Text parts of the current branch's last assistant message, else null.
+function lastAssistantText(ctx: ExtensionContext): string | null {
+  const branch = ctx.sessionManager.getBranch();
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i];
+    if (entry.type === "message" && entry.message.role === "assistant") {
+      return textOf(entry.message.content) || null;
+    }
+  }
+  return null;
+}
+
+function mirrorStatus(ctx: ExtensionContext, status: MirrorStatus): void {
+  try {
+    const plugin = mirrorPlugin();
+    if (!mirrorShadow(plugin)) return;
+    const at = String(Date.now());
+    const record = {
+      kind: "pi-status",
+      at,
+      session_id: ctx.sessionManager.getSessionId(),
+      session_file: ctx.sessionManager.getSessionFile(),
+      cwd: ctx.cwd,
+      status,
+      message: status === "awaiting" || status === "done" ? lastAssistantText(ctx) : null,
+    };
+    const spool = path.join(mirrorState(), "spool");
+    fs.mkdirSync(spool, { recursive: true, mode: 0o700 });
+    const name = `${at}-${process.pid}-${Math.random().toString(36).slice(2, 8)}.raw`;
+    const tmp = path.join(spool, `.${name}.tmp`);
+    // Synchronous, so the file order is the event order; rename publishes it whole.
+    fs.writeFileSync(tmp, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+    fs.renameSync(tmp, path.join(spool, name));
+    const child = spawn(path.join(plugin, "libexec/threads/rwthreads.py"), ["process-spool"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    child.on("error", () => {});
+    child.unref();
+  } catch {
+    // Mirroring is best effort, just like publishing pane state.
+  }
+}
+
 export default function (pi: ExtensionAPI) {
   let named = false;
   let pendingName = "";
@@ -277,6 +358,13 @@ export default function (pi: ExtensionAPI) {
   let shells = 0;
   let turnActive = false;
   let heldWorking = false;
+  // The last context a tap saw, for the held-Working release timer, which
+  // has none of its own.
+  let mirrorCtx: ExtensionContext | undefined;
+  const mirror = (ctx: ExtensionContext, status: MirrorStatus) => {
+    mirrorCtx = ctx;
+    mirrorStatus(ctx, status);
+  };
 
   const set = (pane: string, option: string, value: string) => ["set", "-p", "-t", pane, option, value];
   const unset = (pane: string, option: string) => ["set", "-pu", "-t", pane, option];
@@ -333,6 +421,7 @@ export default function (pi: ExtensionAPI) {
       fallback ? set(pane, "@agent_name", fallback) : nameCommand(pane, sessionName),
       prompt ? unset(pane, "@agent_empty") : set(pane, "@agent_empty", "1"),
     ]);
+    mirror(ctx, "bind");
   });
 
   // /tree keeps the runtime alive, unlike /resume, so restore its new branch
@@ -360,7 +449,7 @@ export default function (pi: ExtensionAPI) {
     pendingName = sanitize(event.text, 40);
   });
 
-  pi.on("agent_start", () => {
+  pi.on("agent_start", (_event, ctx) => {
     turnActive = true;
     heldWorking = false;
     const pane = paneTarget();
@@ -371,18 +460,21 @@ export default function (pi: ExtensionAPI) {
       named = true;
     }
     void publish(commands);
+    mirror(ctx, "working");
   });
 
-  pi.on("ui_prompt_start", () => {
+  pi.on("ui_prompt_start", (_event, ctx) => {
     const pane = paneTarget();
     if (!pane) return;
     void publish(setState(pane, "awaiting", now()));
+    mirror(ctx, "awaiting");
   });
 
   pi.on("ui_prompt_end", (_event, ctx) => {
     const pane = paneTarget();
     if (!pane || ctx.isIdle()) return;
     void publish(setState(pane, "working", now()));
+    mirror(ctx, "working");
   });
 
   pi.on("agent_settled", (_event, ctx) => {
@@ -395,6 +487,7 @@ export default function (pi: ExtensionAPI) {
     void publish(
       awaiting ? setState(pane, "awaiting", at) : heldWorking ? setState(pane, "working", at) : [settleCommand(pane, at)],
     );
+    mirror(ctx, awaiting ? "awaiting" : heldWorking ? "working" : "done");
   });
 
   // The last subagent finishing normally starts a parent turn, which settles
@@ -406,6 +499,7 @@ export default function (pi: ExtensionAPI) {
       if (!heldWorking || turnActive || subs + shells > 0) return;
       heldWorking = false;
       void publish([settleCommand(pane, now())]);
+      if (mirrorCtx) mirror(mirrorCtx, "done");
     }, SUBS_SETTLE_MS);
   };
   pi.events.on("pif:subagents", (data) => {

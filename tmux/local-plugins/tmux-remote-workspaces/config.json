@@ -6,6 +6,18 @@
       "notes": "Always-on macOS Mini worker; terminal, Xcode, and Simulator duties."
     }
   ],
+  "thread_mirroring": {
+    "mode": "off",
+    "authority": "mini",
+    "recent_days": 30,
+    "on_status": ["hooks/on-status-webhook"],
+    "on_status_timeout_seconds": 5,
+    "first_generation_cap_bytes": 1073741824,
+    "never_mirror": ["Developer/tools", "Developer/ghidra_proj"],
+    "client_heartbeat_seconds": 60,
+    "absent_after_seconds": 120,
+    "safety_pass_seconds": 120
+  },
   "ssh": {
     "connect_timeout_seconds": 8,
     "preflight_timeout_seconds": 10,

@@ -203,3 +203,10 @@ tmux bind-key PPage if-shell -F '#{@remote-host}' \
 # the resulting path into the pane (docs/tasks/drop-to-remote-paste.md, D3).
 # run-shell -b: tmux never waits on osascript or the copy.
 tmux bind-key C-v run-shell -b "bash '$PLUGIN_DIR/scripts/rw-paste-image.sh' '#{pane_id}'"
+
+# --- Thread mirroring (v2) background processes ------------------------------
+# scripts/threads-launch.sh starts the laptop control-stream client (D13) only
+# when thread_mirroring.mode is "shadow" and this host is not the authority.
+# In "off" and "control" it runs jq and nothing else. Idempotent: the client
+# holds a flock, so a config reload never starts a second one.
+bash "$PLUGIN_DIR/scripts/threads-launch.sh" >/dev/null 2>&1 || true

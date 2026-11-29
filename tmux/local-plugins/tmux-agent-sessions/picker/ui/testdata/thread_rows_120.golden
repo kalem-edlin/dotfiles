@@ -1,0 +1,11 @@
+     pi bbbbbbbb Developer/elsewhere remote                                                                    Done 1m  |
+▌ co exp/gone missing                                                                                                   |
+  ya main                                                                                                               |
+     misc                                                                                            │  0      │    5M |
+  co exp/heavy                                                                                                         |
+  co 1a2b3c4                                                                             1 Done 15m  │  1 15m  │  400M |
+  co main                                                                              1 Working 2m  │  1 2m   │  600M |
+  co exp/roll-hiring                                                      1 Awaiting 5m   1 Done 1m  │  2 1m   │  980M |
+  ↳  claude aaaaaaaa dev/roll-hiring remote                                                                Working 12m  |
+  do main                                                                             1 Working 15s  │  1 15s  │  810M |
+  ↳  claude cccccccc dev/dotfiles remote                                                                  Awaiting 30s  |

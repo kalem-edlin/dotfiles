@@ -18,6 +18,7 @@ const originalEnvironment = {
   TMUX: process.env.TMUX,
   TMUX_PANE: process.env.TMUX_PANE,
   AGENT_STATE_PANE: process.env.AGENT_STATE_PANE,
+  RW_THREADS_PLUGIN_DIR: process.env.RW_THREADS_PLUGIN_DIR,
 };
 
 before(async () => {
@@ -26,6 +27,9 @@ before(async () => {
   delete process.env.TMUX;
   delete process.env.TMUX_PANE;
   delete process.env.AGENT_STATE_PANE;
+  // The thread-mirroring tap stays off here whatever the machine's config
+  // says; its cases are in agent-state-threads.test.mjs.
+  process.env.RW_THREADS_PLUGIN_DIR = "/nonexistent/agent-state-test-only";
   childProcess.execFile = (file, args, options, callback) => {
     assert.equal(file, "tmux");
     assert.equal(options.timeout, 5000);

@@ -101,7 +101,8 @@ const clientFormat = "#{session_id}" + sep + "#{pane_id}"
 var paneMemPath = ""
 
 // Load reads one snapshot: one tmux call, then one pane-mem call, then
-// rw's ownership records (a directory read, no process; D10).
+// rw's ownership records (a directory read, no process; D10) and the
+// thread feed (one file read, no process; D14).
 func (a *actions) Load() (*state.Snapshot, error) {
 	var args []string
 	if a.client != "" {
@@ -123,7 +124,11 @@ func (a *actions) Load() (*state.Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	return buildSnapshot(cl, rows, mem, time.Now().Unix(), a.worktrees(), readOwnership()), nil
+	snap := buildSnapshot(cl, rows, mem, time.Now().Unix(), a.worktrees(), readOwnership())
+	// The remote threads of the laptop client's feed: one more file read,
+	// no process (D14, W8).
+	attachThreads(snap, readFeed(), home())
+	return snap, nil
 }
 
 // worktrees is the discovery result, read on the first load and kept for
