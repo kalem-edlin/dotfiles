@@ -14,21 +14,48 @@
 #   p2-drill.sh snapshot <label>
 #   p2-drill.sh lag conversation <thread_id> <count> [--label L] [--non-interactive]
 #   p2-drill.sh lag source <thread_id> <count> --allow-write-marker [--label L] [--non-interactive]
+#   p2-drill.sh lag source-idle <thread_id> <count> --allow-write-marker [--label L]
+#   p2-drill.sh lag conversation-idle <thread_id> <count> [--label L] [--non-interactive]
 #   p2-drill.sh summary [--label L]
 #
-# lag conversation: you make ONE change in the thread's own session (send a
-#   prompt, let the agent answer) and press enter; the script never writes to
-#   a provider transcript. With --non-interactive it runs $P2_DRILL_CHANGE_CMD
-#   instead of waiting for enter (tests and sandbox evidence only).
-# lag source: the script appends a timestamped line to `.p2-drill-marker`
-#   inside the thread's root (an untracked file; delete it when the drills are
-#   done) and waits for the source generation id to change. It refuses unless
-#   you pass --allow-write-marker and this host controls the thread.
+# Mirroring is event driven (docs/tasks/remote-thread-mirroring.md, 2026-11-28):
+# a thread mirrors when a turn ends or starts (a committed status event), on
+# laptop sleep, on handoff/take, and on a slow safety pass about every 2
+# minutes. So the lag is measured from the triggering event, not from the
+# change:
 #
-# The measured lag is the time from the change to the first
+# lag conversation: you send ONE prompt in the thread when the script says
+#   so, and let the agent answer. The script waits for the turn's Done or
+#   Awaiting event (`rw threads watch <id> --until awaiting,done --after
+#   <seq>`, which prints the journal line; only its status, sequence and
+#   committed_at are kept) and measures from that event's `committed_at` to
+#   the first poll that shows a new conversation generation id. The script
+#   never writes to a provider transcript.
+# lag source: like conversation, plus the script appends a timestamped line to
+#   `.p2-drill-marker` inside the thread's root MARKER_DELAY seconds after the
+#   turn's Working event, i.e. inside the turn (an untracked file; delete it
+#   when the drills are done). Send a prompt that keeps the agent busy for at
+#   least 20 s (for example: run `sleep 25` in the shell, then say done). The
+#   lag is measured from the turn's Done, the same way. A generation another
+#   trigger (sleep, safety pass) promoted before Done is recorded as
+#   `before_event` and not counted. It refuses unless you pass
+#   --allow-write-marker and this host controls the thread.
+# lag source-idle: the script appends the marker while no turn runs and
+#   measures from the write to the new source generation: this is the safety
+#   pass bound (safety_pass_seconds plus one pass, about 2.5 minutes).
+# lag conversation-idle: make ONE change in the thread's session outside a
+#   turn and press enter; measured from the enter (the safety pass bound
+#   too). With --non-interactive it runs $P2_DRILL_CHANGE_CMD instead.
+# With --non-interactive, `lag conversation` and `lag source` run
+#   $P2_DRILL_CHANGE_CMD in the background (tests and sandbox evidence only):
+#   it plays the whole turn (start event, a few seconds of work, end event).
+#
+# The measured lag is the time from the event to the first
 # `rw threads list --json` poll (every 0.5 s, relayed to the authority) that
 # shows a new generation id for that channel on the authority: an upper bound
-# with about 0.5 s plus one list call of resolution.
+# with about 0.5 s plus one list call of resolution. `committed_at` is the
+# authority's clock and the poll time is this host's: expect their skew in the
+# number (NTP keeps it well under a second).
 #
 # Environment:
 #   P2_DRILL_RW           the rw command (default: rw on PATH, else ../scripts/rw)
@@ -36,14 +63,16 @@
 #                         ${XDG_STATE_HOME:-$HOME/.local/state}/thread-mirror-v2})
 #   P2_DRILL_LOG          JSONL log (default: $HOME/p2-drill.jsonl)
 #   P2_DRILL_NONINTERACTIVE=1   same as --non-interactive
-#   P2_DRILL_CHANGE_CMD   command that makes the conversation change when
-#                         non-interactive
+#   P2_DRILL_CHANGE_CMD   command run when non-interactive (see above)
 #   P2_DRILL_POLL         poll interval seconds (default 0.5)
-#   P2_DRILL_TIMEOUT      give up on one measurement after this many seconds
-#                         (default 120)
+#   P2_DRILL_TIMEOUT      give up on one measurement this many seconds after
+#                         its event (default 90; 300 for the -idle channels)
+#   P2_DRILL_TURN_TIMEOUT give up waiting for a turn's events after this many
+#                         seconds (default 900)
+#   P2_DRILL_MARKER_DELAY seconds after the Working event before the marker is
+#                         written (default 8: past the turn-start pass)
 #   P2_DRILL_GAP_MIN / P2_DRILL_GAP_MAX   random pause between repeated
-#                         measurements, seconds (default 1 and 20: the changes
-#                         land at varied phases of the 10 s / 30 s passes)
+#                         measurements, seconds (default 1 and 5)
 #
 # Exit codes: 0 ok, 1 a measurement timed out or a command failed, 64 usage.
 
@@ -60,9 +89,11 @@ fi
 STATE_DIR="${P2_DRILL_STATE_DIR:-${THREAD_MIRROR_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/thread-mirror-v2}}"
 LOG="${P2_DRILL_LOG:-$HOME/p2-drill.jsonl}"
 POLL="${P2_DRILL_POLL:-0.5}"
-TIMEOUT="${P2_DRILL_TIMEOUT:-120}"
+TIMEOUT_SET="${P2_DRILL_TIMEOUT:-}"
+TURN_TIMEOUT="${P2_DRILL_TURN_TIMEOUT:-900}"
+MARKER_DELAY="${P2_DRILL_MARKER_DELAY:-8}"
 GAP_MIN="${P2_DRILL_GAP_MIN:-1}"
-GAP_MAX="${P2_DRILL_GAP_MAX:-20}"
+GAP_MAX="${P2_DRILL_GAP_MAX:-5}"
 NONINTERACTIVE="${P2_DRILL_NONINTERACTIVE:-0}"
 MARKER_NAME=".p2-drill-marker"
 
@@ -166,9 +197,10 @@ cmd_snapshot() {
 # lag <channel> <thread_id> <count>
 # ---------------------------------------------------------------------------
 
-# wait_change <thread_id> <channel-key> <baseline-gid|""> -- polls the relayed
-# list until that thread's generation id for the channel differs from the
-# baseline. Prints one JSON object; exit 0 when changed, 1 on timeout.
+# wait_change <thread_id> <channel-key> <baseline-gid|""> -- (the -idle
+# channels) polls the relayed list until that thread's generation id for the
+# channel differs from the baseline. Prints one JSON object; exit 0 when
+# changed, 1 on timeout.
 wait_change() {
   /usr/bin/python3 -I - "$RW_BIN" "$1" "$2" "$3" "$TIMEOUT" "$POLL" <<'PY'
 import json, subprocess, sys, time
@@ -209,6 +241,156 @@ while True:
 PY
 }
 
+# measure_turn <thread_id> <conversation|source> <marker path|-> <change cmd|-> -- one
+# event-triggered measurement (see the header). Prints one JSON object; exit 0
+# when a lag was measured or the generation was promoted before the event, 1
+# otherwise.
+measure_turn() {
+  /usr/bin/python3 -I - "$RW_BIN" "$1" "$2" "$3" "$4" "$TIMEOUT" "$TURN_TIMEOUT" "$POLL" "$MARKER_DELAY" <<'PY'
+import datetime, json, subprocess, sys, time
+rw, tid, channel, marker, change_cmd, timeout, turn_timeout, poll, delay = sys.argv[1:10]
+timeout, turn_timeout, poll, delay = float(timeout), float(turn_timeout), float(poll), float(delay)
+key = "source" if channel == "source" else "conversation"
+samples = []   # (time the list call returned, generation id)
+errors = []
+
+
+def out(**kw):
+    base = {"changed": False, "lag_seconds": None, "outcome": None, "to_generation": None,
+            "from_generation": None, "event_sequence": None, "event_status": None,
+            "event_committed_at": None, "polls": len(samples), "error": None}
+    base.update(kw)
+    print(json.dumps(base))
+    sys.exit(0 if base["outcome"] in ("promoted", "before_event") else 1)
+
+
+def sample():
+    try:
+        p = subprocess.run([rw, "threads", "list", "--json"], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, universal_newlines=True)
+        now = time.time()
+        if p.returncode != 0:
+            errors.append("rw threads list --json exited %d" % p.returncode)
+            return None
+        rows = [r for r in json.loads(p.stdout).get("threads", []) if r.get("thread_id") == tid]
+        if not rows:
+            errors.append("thread not in list")
+            return None
+        gid = ((rows[0].get("generations") or {}).get(key) or {}).get("generation_id")
+        samples.append((now, gid))
+        return gid
+    except (ValueError, OSError) as e:
+        errors.append("list failed: %s" % type(e).__name__)
+        return None
+
+
+def event_of(text):
+    """The last JSON object with a sequence: only status, sequence and
+    committed_at are kept (the line also carries the assistant's message)."""
+    for line in reversed(text.splitlines()):
+        try:
+            v = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(v, dict):
+            seq = v.get("sequence", v.get("status_event_sequence"))
+            if isinstance(seq, int):
+                return {"sequence": seq, "status": v.get("status"), "committed_at": v.get("committed_at")}
+    return None
+
+
+def watch(until, after=None):
+    argv = [rw, "threads", "watch", tid, "--until", until]
+    if after is not None:
+        argv += ["--after", str(after)]
+    return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, universal_newlines=True)
+
+
+def wait_watch(proc, give_up, keep_sampling=True):
+    """Poll the list while a watch runs. -> its event, or None on give-up."""
+    n = 0
+    t0 = time.time()
+    while proc.poll() is None:
+        if time.time() > give_up:
+            proc.kill()
+            proc.wait()
+            return None
+        if keep_sampling:
+            sample()
+        n += 1
+        time.sleep(max(0.0, t0 + n * poll - time.time()))
+    return event_of(proc.stdout.read())
+
+
+def epoch(iso):
+    try:
+        return datetime.datetime.strptime(iso, "%Y-%m-%dT%H:%M:%S.%fZ").replace(
+            tzinfo=datetime.timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+overall = time.time() + turn_timeout
+# 1. the baseline: the thread's current Awaiting or Done event (immediate when it is idle)
+w = watch("awaiting,done")
+base_ev = wait_watch(w, overall, keep_sampling=False)
+if base_ev is None:
+    out(outcome="error", error="no Awaiting/Done baseline (thread working too long, or watch failed)")
+seq0 = base_ev["sequence"]
+sample()
+# 2. the turn
+if change_cmd != "-":
+    subprocess.Popen(["bash", "-c", change_cmd], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+else:
+    sys.stderr.write("send ONE prompt in the thread now%s\n" % (
+        " (keep the agent busy for at least 20 s)" if channel == "source" else ""))
+    sys.stderr.flush()
+gid_at_marker = None
+after = seq0
+if channel == "source":
+    wk = watch("working", seq0)
+    ev_work = wait_watch(wk, overall)
+    if ev_work is None:
+        out(outcome="error", error="no Working event: no prompt was sent, or the watch failed")
+    after = ev_work["sequence"]
+    until = time.time() + delay
+    while time.time() < until:
+        sample()
+        time.sleep(min(poll, max(0.0, until - time.time())))
+    sample()
+    gid_at_marker = samples[-1][1] if samples else None
+    with open(marker, "a") as f:
+        f.write("%s turn marker\n" % datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"))
+w = watch("awaiting,done", after)
+ev = wait_watch(w, overall)
+if ev is None:
+    out(outcome="error", error="the turn did not end (no Awaiting/Done event)")
+t_ev = epoch(ev["committed_at"])
+if t_ev is None:
+    out(outcome="error", error="the event has no committed_at", event_sequence=ev["sequence"], event_status=ev["status"])
+before = [g for (t, g) in samples if t <= t_ev]
+baseline = before[-1] if before else (samples[0][1] if samples else None)
+meta = dict(event_sequence=ev["sequence"], event_status=ev["status"], event_committed_at=ev["committed_at"],
+            from_generation=baseline)
+if channel == "source" and gid_at_marker is not None and baseline != gid_at_marker:
+    out(outcome="before_event", to_generation=baseline, **meta)
+# 3. wait for the promotion after the event
+give_up = time.time() + timeout
+n = 0
+t0 = time.time()
+while True:
+    gid = sample()
+    if gid is not None and gid != baseline and samples[-1][0] > t_ev:
+        out(outcome="promoted", changed=True, lag_seconds=round(samples[-1][0] - t_ev, 3), to_generation=gid, **meta)
+    if time.time() > give_up:
+        out(outcome="timeout", error=(errors[-1] if errors else "timeout"), **meta)
+    n += 1
+    time.sleep(max(0.0, t0 + n * poll - time.time()))
+PY
+}
+
 # list_row <thread_id> -> the thread's list row as JSON (empty when none)
 list_row() {
   rw_threads list --json 2>/dev/null | jq -c --arg t "$1" '.threads[] | select(.thread_id == $t)' 2>/dev/null
@@ -233,7 +415,7 @@ cmd_lag() {
         ;;
       --timeout)
         [ $# -ge 2 ] || usage
-        TIMEOUT="$2"
+        TIMEOUT_SET="$2"
         shift
         ;;
       -*) usage ;;
@@ -245,72 +427,106 @@ cmd_lag() {
   channel="${pos[0]}"
   tid="${pos[1]}"
   count="${pos[2]}"
-  case "$channel" in conversation | source) ;; *) usage ;; esac
+  case "$channel" in conversation | source | source-idle | conversation-idle) ;; *) usage ;; esac
   case "$count" in '' | *[!0-9]* | 0) usage ;; esac
   printf '%s' "$tid" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' || usage
   tid="$(printf '%s' "$tid" | tr 'A-F' 'a-f')"
   local mode=interactive
   [ "$NONINTERACTIVE" = 1 ] && mode=non-interactive
+  case "$channel" in
+    *-idle) TIMEOUT="${TIMEOUT_SET:-300}" ;;
+    *) TIMEOUT="${TIMEOUT_SET:-90}" ;;
+  esac
 
   local row
   row="$(list_row "$tid")"
   [ -n "$row" ] || die "thread $tid is not in 'rw threads list --json' (authority unreachable, or mode is off)"
   local marker=""
-  if [ "$channel" = source ]; then
-    if [ "$allow" != 1 ]; then
-      DIE_CODE=64 die "lag source appends a line to $MARKER_NAME inside the thread's root; pass --allow-write-marker to allow it"
-    fi
-    local host controller root
-    host="$(rw_threads whoami --json 2>/dev/null | jq -r .host)"
-    controller="$(printf '%s' "$row" | jq -r .controller)"
-    root="$(printf '%s' "$row" | jq -r .root)"
-    [ "$host" = "$controller" ] || die "this host ($host) does not control the thread ($controller): run the source drill where it is controlled"
-    case "$root" in /*) ;; *) root="$HOME/$root" ;; esac
-    [ -d "$root" ] || die "root $root does not exist on this host"
-    marker="$root/$MARKER_NAME"
-  elif [ "$mode" = non-interactive ] && [ -z "${P2_DRILL_CHANGE_CMD:-}" ]; then
-    DIE_CODE=64 die "--non-interactive conversation lag needs P2_DRILL_CHANGE_CMD"
+  case "$channel" in
+    source | source-idle)
+      if [ "$allow" != 1 ]; then
+        DIE_CODE=64 die "lag $channel appends a line to $MARKER_NAME inside the thread's root; pass --allow-write-marker to allow it"
+      fi
+      local host controller root
+      host="$(rw_threads whoami --json 2>/dev/null | jq -r .host)"
+      controller="$(printf '%s' "$row" | jq -r .controller)"
+      root="$(printf '%s' "$row" | jq -r .root)"
+      [ "$host" = "$controller" ] || die "this host ($host) does not control the thread ($controller): run the source drill where it is controlled"
+      case "$root" in /*) ;; *) root="$HOME/$root" ;; esac
+      [ -d "$root" ] || die "root $root does not exist on this host"
+      marker="$root/$MARKER_NAME"
+      ;;
+  esac
+  if [ "$mode" = non-interactive ] && [ -z "${P2_DRILL_CHANGE_CMD:-}" ] && [ "$channel" != source-idle ]; then
+    DIE_CODE=64 die "--non-interactive $channel lag needs P2_DRILL_CHANGE_CMD"
   fi
 
-  local i=1 lags="[]" bad=0 base res changed lag to polls err ts
+  local i=1 lags="[]" bad=0 skipped=0 base res changed lag to polls err ts outcome fromg evseq evstatus evat key
   while [ "$i" -le "$count" ]; do
-    row="$(list_row "$tid")"
-    [ -n "$row" ] || die "thread $tid vanished from the list"
-    base="$(printf '%s' "$row" | jq -r --arg k "$channel" '(.generations[(if $k == "source" then "source" else "conversation" end)].generation_id) // ""')"
     ts="$(iso_now)"
-    if [ "$channel" = source ]; then
-      printf '%s iteration %s\n' "$ts" "$i" >>"$marker"
-    elif [ "$mode" = non-interactive ]; then
-      bash -c "$P2_DRILL_CHANGE_CMD" >/dev/null 2>&1 || die "P2_DRILL_CHANGE_CMD failed"
-    else
-      printf '[%s/%s] make ONE change in the thread (send a prompt / let it answer), then press enter: ' "$i" "$count" >&2
-      read -r _ || die "no input"
-    fi
-    res="$(wait_change "$tid" "$channel" "$base")"
+    case "$channel" in
+      conversation | source)
+        local cmd="-"
+        [ "$mode" = non-interactive ] && cmd="$P2_DRILL_CHANGE_CMD"
+        res="$(measure_turn "$tid" "$channel" "${marker:--}" "$cmd")"
+        [ -n "$res" ] || res='{"changed":false,"outcome":"error","error":"measurement helper failed"}'
+        ;;
+      *)
+        key=conversation
+        [ "$channel" = source-idle ] && key=source
+        row="$(list_row "$tid")"
+        [ -n "$row" ] || die "thread $tid vanished from the list"
+        base="$(printf '%s' "$row" | jq -r --arg k "$key" '(.generations[$k].generation_id) // ""')"
+        if [ "$channel" = source-idle ]; then
+          printf '%s iteration %s\n' "$ts" "$i" >>"$marker"
+        elif [ "$mode" = non-interactive ]; then
+          bash -c "$P2_DRILL_CHANGE_CMD" >/dev/null 2>&1 || die "P2_DRILL_CHANGE_CMD failed"
+        else
+          printf '[%s/%s] make ONE change in the thread outside a turn, then press enter: ' "$i" "$count" >&2
+          read -r _ || die "no input"
+        fi
+        res="$(wait_change "$tid" "$key" "$base")"
+        res="$(printf '%s' "$res" | jq -c --arg from "$base" '. + {outcome: (if .changed then "promoted" else "timeout" end), from_generation: (if $from == "" then null else $from end)}')"
+        ;;
+    esac
     changed="$(printf '%s' "$res" | jq -r .changed)"
+    outcome="$(printf '%s' "$res" | jq -r '.outcome // "error"')"
     lag="$(printf '%s' "$res" | jq -c .lag_seconds)"
-    to="$(printf '%s' "$res" | jq -c .to_generation)"
-    polls="$(printf '%s' "$res" | jq -c .polls)"
-    err="$(printf '%s' "$res" | jq -c .error)"
+    to="$(printf '%s' "$res" | jq -c '.to_generation // null')"
+    fromg="$(printf '%s' "$res" | jq -c '.from_generation // null')"
+    polls="$(printf '%s' "$res" | jq -c '.polls // 0')"
+    err="$(printf '%s' "$res" | jq -c '.error // null')"
+    evseq="$(printf '%s' "$res" | jq -c '.event_sequence // null')"
+    evstatus="$(printf '%s' "$res" | jq -c '.event_status // null')"
+    evat="$(printf '%s' "$res" | jq -c '.event_committed_at // null')"
     log_line "$(jq -nc --arg ts "$ts" --arg label "$label" --arg channel "$channel" --arg tid "$tid" --arg mode "$mode" \
-      --argjson i "$i" --argjson n "$count" --argjson lag "$lag" --arg from "$base" --argjson to "$to" \
-      --argjson polls "$polls" --argjson err "$err" --arg changed "$changed" \
+      --argjson i "$i" --argjson n "$count" --argjson lag "$lag" --argjson from "$fromg" --argjson to "$to" \
+      --argjson polls "$polls" --argjson err "$err" --arg outcome "$outcome" --argjson evseq "$evseq" \
+      --argjson evstatus "$evstatus" --argjson evat "$evat" \
       '{type: "lag", ts: $ts, label: $label, channel: $channel, thread_id: $tid, mode: $mode, iteration: $i, count: $n,
-        lag_seconds: $lag, from_generation: (if $from == "" then null else $from end), to_generation: $to,
-        polls: $polls, timed_out: ($changed != "true"), error: $err}')"
-    if [ "$changed" = true ]; then
-      printf '[%s/%s] %s lag %.2f s\n' "$i" "$count" "$channel" "$lag"
-      lags="$(printf '%s' "$lags" | jq -c --argjson l "$lag" '. + [$l]')"
-    else
-      printf '[%s/%s] %s: no new generation within %s s (%s)\n' "$i" "$count" "$channel" "$TIMEOUT" "$err" >&2
-      bad=$((bad + 1))
-    fi
+        lag_seconds: $lag, from_generation: $from, to_generation: $to, outcome: $outcome,
+        event: (if $evseq == null then null else {sequence: $evseq, status: $evstatus, committed_at: $evat} end),
+        polls: $polls, timed_out: ($outcome != "promoted" and $outcome != "before_event"), error: $err}')"
+    case "$outcome" in
+      promoted)
+        printf '[%s/%s] %s lag %.2f s\n' "$i" "$count" "$channel" "$lag"
+        lags="$(printf '%s' "$lags" | jq -c --argjson l "$lag" '. + [$l]')"
+        ;;
+      before_event)
+        printf '[%s/%s] %s: promoted before the turn ended (sleep or safety pass), not counted\n' "$i" "$count" "$channel"
+        skipped=$((skipped + 1))
+        ;;
+      *)
+        printf '[%s/%s] %s: no promotion measured (%s: %s)\n' "$i" "$count" "$channel" "$outcome" "$err" >&2
+        bad=$((bad + 1))
+        ;;
+    esac
     i=$((i + 1))
     if [ "$i" -le "$count" ]; then
       /usr/bin/python3 -I -c 'import random, sys, time; a, b = float(sys.argv[1]), float(sys.argv[2]); time.sleep(random.uniform(a, max(a, b)))' "$GAP_MIN" "$GAP_MAX"
     fi
   done
-  printf '%s %s: %s\n' "$channel" "$label" "$(printf '%s' "$lags" | stats_json)"
+  printf '%s %s: %s%s\n' "$channel" "$label" "$(printf '%s' "$lags" | stats_json)" "$([ "$skipped" -gt 0 ] && printf ' (%s before the turn ended, not counted)' "$skipped")"
   [ "$bad" -eq 0 ]
 }
 
@@ -342,7 +558,7 @@ cmd_summary() {
     | group_by([.channel, .label]) | .[]
     | . as $g
     | ([$g[] | select(.lag_seconds != null) | .lag_seconds] | stats) as $s
-    | "\($g[0].channel)\t\($g[0].label)\tmeasurements=\($g | length)\tok=\($s.count)\ttimed_out=\([$g[] | select(.timed_out)] | length)\tmax=\($s.max | r) s\tp95=\($s.p95 | r) s"
+    | "\($g[0].channel)\t\($g[0].label)\tmeasurements=\($g | length)\tok=\($s.count)\ttimed_out=\([$g[] | select(.timed_out)] | length)\tbefore_event=\([$g[] | select(.outcome == "before_event")] | length)\tmax=\($s.max | r) s\tp95=\($s.p95 | r) s"
   ' "$LOG" | sed 's/^/lag  /'
   echo "errors and rejections:"
   jq -sr --arg label "$label" '

@@ -13,7 +13,7 @@
 #   conversation and source payloads are rejected, the laptop stops capturing,
 #   the authority loop mirrors the thread, the laptop pulls it, never two
 #   accepted writers for an epoch); laptop offline.
-# Stub tmux and fake ssh only; no real watchman.
+# Stub tmux and fake ssh only; no power listener.
 
 set -uo pipefail
 # shellcheck source=lib.sh
@@ -45,7 +45,7 @@ both_present() { [ "$(ngen "$CONV1")" -ge 1 ] && [ "$(ngen "$ROOT1")" -ge 1 ]; }
 # ============================================================================
 # P2-P07: ssh loss
 # ============================================================================
-start_loop laptop "${FAST[@]}" "${NOWM[@]}"
+start_loop laptop "${FAST[@]}"
 check "ssh loss: the loop runs" wait_for 10 loop_up "$LSTATE_LOOP"
 check "ssh loss: the first generations exist" wait_for 20 both_present
 sleep 1.5
@@ -88,7 +88,7 @@ check "dropped push: the authority holds the full transcript" cmp -s "$CONV1/gen
 LP="$(loop_pid "$LSTATE_LOOP")"
 kill -9 "$LP"
 check "kill -9: the loop is dead" wait_for 5 dead "$LP"
-start_loop laptop "${FAST[@]}" "${NOWM[@]}"
+start_loop laptop "${FAST[@]}"
 check "kill -9: a restart takes the (released) lock" wait_for 10 bash -c '[ -s "$1/pid" ] && [ "$(cat "$1/pid")" != "$2" ] && kill -0 "$(cat "$1/pid")" 2>/dev/null' _ "$LSTATE_LOOP" "$LP"
 stop_loop "$LSTATE_LOOP"
 
@@ -217,7 +217,7 @@ ROOT2="$A_STATE/mirrors/roots/$RID2"
 LPROJ2="$LHOME/Developer/proj2"
 APROJ2="$AHOME/Developer/proj2"
 ACFILE2="$(ls "$AHOME"/.claude/projects/*/"$S2".jsonl)"
-start_loop laptop "${FAST[@]}" "${NOWM[@]}"
+start_loop laptop "${FAST[@]}"
 both2() { [ "$(ngen "$CONV2")" -ge 1 ] && [ "$(ngen "$ROOT2")" -ge 1 ]; }
 check "stale epoch: the laptop loop mirrors its second thread (epoch 1)" wait_for 15 both2
 sleep 1.5
@@ -253,7 +253,7 @@ eq "stale epoch: the source pointer never moved" "$(cur_gid "$ROOT3")" "$R3"
 eq "stale epoch: the rejected source payload is not a generation" "$(ngen "$ROOT3")" "1"
 # the authority loop now mirrors it; the running laptop loop pulls it
 T1_STATE="$(ngen "$CONV1")/$(cur_gid "$CONV1")/$(ngen "$ROOT1")/$(cur_gid "$ROOT1")"
-start_loop auth "${FAST[@]}" "${NOWM[@]}"
+start_loop auth "${FAST[@]}"
 auth2() { [ "$(ngen "$CONV2")" -ge 2 ] && [ "$(ngen "$ROOT2")" -ge 2 ]; }
 check "no split brain: the authority loop mirrors its own thread (epoch 2)" wait_for 15 auth2
 AC2="$(cur_gid "$CONV2")"

@@ -2,13 +2,16 @@
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC2016 # bash -c bodies and jq programs are deliberately single-quoted
 # Thread mirroring P2, W9: the real-host drill recorder (p2-drill.sh) run
-# against the fake two hosts with small intervals (conversation 1 s, source 2 s).
+# against the fake two hosts, event driven (a 600 s safety pass, so only the turn events
+# promote; coalesce 0.2 s). The "agent" is fake-turn (threads_p2_lib.sh): it spools a turn
+# start, works for a few seconds and spools the turn end, as the hooks would.
 #   snapshot  one JSON line with the whoami, the per-thread fields and the
 #             local mirror facts, and nothing from transcripts or sources
-#   lag       source (the script writes the marker, only with
-#             --allow-write-marker, only on the controlling host),
-#             conversation (non-interactive change command, and the
-#             interactive enter-driven mode), timeouts recorded and reported
+#   lag       conversation and source, measured from the turn's Done/Awaiting
+#             `committed_at` (source: the script writes the marker inside the
+#             turn, only with --allow-write-marker, only on the controlling
+#             host), the interactive mode (the operator sends the prompt),
+#             the -idle channels (no event: the safety pass), timeouts recorded
 #   summary   per channel/label count, max, p95 and every error
 # Stub tmux and fake ssh only.
 
@@ -30,7 +33,7 @@ export RW_THREADS_CLIENT_BACKOFF_MIN=0.2 RW_THREADS_CLIENT_BACKOFF_MAX=1
 DRILL="$RW_TEST_DIR/p2-drill.sh"
 LOGF="$SANDBOX/p2-drill.jsonl"
 export P2_DRILL_RW="$RW" P2_DRILL_LOG="$LOGF" P2_DRILL_STATE_DIR="$L_STATE"
-export P2_DRILL_POLL=0.2 P2_DRILL_GAP_MIN=0.1 P2_DRILL_GAP_MAX=0.5 P2_DRILL_TIMEOUT=30
+export P2_DRILL_POLL=0.2 P2_DRILL_GAP_MIN=0.1 P2_DRILL_GAP_MAX=0.5 P2_DRILL_TIMEOUT=30 P2_DRILL_TURN_TIMEOUT=60 P2_DRILL_MARKER_DELAY=4
 unset P2_DRILL_NONINTERACTIVE P2_DRILL_CHANGE_CMD
 drill() { bash "$DRILL" "$@"; }
 
@@ -72,7 +75,7 @@ sleep 600 &
 ASERVER=$!
 disown "$ASERVER"
 (
-  export RW_THREADS_MIRROR_CONV_SECONDS=1 RW_THREADS_MIRROR_SOURCE_SECONDS=2 RW_THREADS_MIRROR_SETTLE_MS=200 RW_THREADS_WATCHMAN_BIN=none
+  export RW_THREADS_MIRROR_SAFETY_SECONDS=600 RW_THREADS_MIRROR_COALESCE_SECONDS=0.2
   "$RW" threads client --tmux-server-pid "$LSERVER" >/dev/null 2>&1 &
   "$RW" threads mirror-loop --tmux-server-pid "$LSERVER" >/dev/null 2>&1 &
   "$AUTH" threads mirror-loop --tmux-server-pid "$ASERVER" >/dev/null 2>&1 &
@@ -81,6 +84,7 @@ check "setup: client and both loops up" wait_for 8 bash -c '[ -n "$(cat "$1/clie
 both_gens() { [ -s "$A_STATE/mirrors/conversations/$T1/current.json" ] && [ -n "$(ls "$A_STATE/mirrors/roots" 2>/dev/null)" ]; }
 check "setup: first generations promoted" wait_for 30 both_gens
 sleep 2.5 # let the first pass settle
+p2_write_fake_turn "$SANDBOX/bin/fake-turn"
 
 # =============================================================================
 # snapshot
@@ -114,8 +118,13 @@ drill snapshot >/dev/null 2>&1
 eq "snapshot: a missing label is a usage error" "$?" "64"
 
 # =============================================================================
-# lag source
+# lag source (a marker written inside a turn, measured from the turn's Done)
 # =============================================================================
+# the thread has been "working" since its bind: one turn ends it (an operator's thread is idle)
+bash "$SANDBOX/bin/fake-turn" 1 >/dev/null 2>&1
+check "setup: the thread is awaiting (the baseline every measurement starts from)" wait_for 10 bash -c '"$1" threads list --json | jq -e --arg t "$2" ".threads[] | select(.thread_id == \$t and .status == \"awaiting\")" >/dev/null' _ "$RW" "$T1"
+sleep 3 # the turn-end pass
+export P2_DRILL_CHANGE_CMD="bash '$SANDBOX/bin/fake-turn' 7"
 drill lag source "$T1" 2 --label src-test >/dev/null 2>"$SANDBOX/e1.err"
 eq "lag source without --allow-write-marker exits 64" "$?" "64"
 check "...and wrote no marker" test ! -e "$LPROJ/.p2-drill-marker"
@@ -124,16 +133,16 @@ drill lag source "$T1" 2 --allow-write-marker --non-interactive --label src-test
 eq "lag source x2: exit 0" "$?" "0"
 cat "$SANDBOX/lag-src.out"
 eq "lag source: the marker has one timestamped line per measurement" "$(wc -l <"$LPROJ/.p2-drill-marker" | tr -d ' ')" "2"
-check "lag source: marker lines are timestamps and nothing else" bash -c 'grep -Eq "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]+Z iteration [12]$" "$1" && [ "$(wc -l <"$1" | tr -d " ")" = 2 ]' _ "$LPROJ/.p2-drill-marker"
+check "lag source: marker lines are timestamps and nothing else" bash -c 'grep -Eq "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]+Z turn marker$" "$1" && [ "$(wc -l <"$1" | tr -d " ")" = 2 ]' _ "$LPROJ/.p2-drill-marker"
 eq "lag source: two measurement lines" "$(type_lines lag | wc -l | tr -d ' ')" "2"
 eq "lag source: line fields" "$(type_lines lag | head -n1 | jq -c '[.channel,.label,.thread_id,.mode,.iteration,.count,.timed_out,.error]')" "[\"source\",\"src-test\",\"$T1\",\"non-interactive\",1,2,false,null]"
-check "lag source: lag is a number within the source interval plus slack" bash -c 'type_ok=$(jq -s "all(.[]; (.lag_seconds | type == \"number\") and .lag_seconds <= 8 and .lag_seconds > 0)" <<<"$1"); [ "$type_ok" = true ]' _ "$(type_lines lag)"
+check "lag source: lag is a positive number measured from the turn's end event" bash -c 'type_ok=$(jq -s "all(.[]; .outcome == \"promoted\" and (.lag_seconds | type == \"number\") and .lag_seconds <= 8 and .lag_seconds > 0 and .event.status == \"awaiting\" and (.event.committed_at | type == \"string\"))" <<<"$1"); [ "$type_ok" = true ]' _ "$(type_lines lag)"
 eq "lag source: the generation id changed in each measurement" "$(type_lines lag | jq -s 'all(.[]; .from_generation != .to_generation and .to_generation != null)')" "true"
 check "lag source: prints max and p95" grep -Eq '"count":2,"max":[0-9.]+,"p95":[0-9.]+' "$SANDBOX/lag-src.out"
 marker_travelled() {
   rm -rf "$SANDBOX/dest-marker"
   auth_rw materialize-source "$RID1" --dest "$SANDBOX/dest-marker" >/dev/null 2>&1 &&
-    [ "$(wc -l <"$SANDBOX/dest-marker/.p2-drill-marker" | tr -d ' ')" = 2 ]
+    [ "$(wc -l <"$SANDBOX/dest-marker/.p2-drill-marker" 2>/dev/null | tr -d ' ')" = 2 ]
 }
 check "lag source: the marker travelled in the source generation (it is an ordinary untracked file)" wait_for 15 marker_travelled
 
@@ -145,40 +154,41 @@ check "...with the reason" grep -q 'does not control the thread' "$SANDBOX/e2.er
 eq "...and the marker is untouched" "$(lines_of "$LPROJ/.p2-drill-marker")" "$LINES_BEFORE"
 
 # =============================================================================
-# lag conversation
+# lag conversation (measured from the turn's Done)
 # =============================================================================
+unset P2_DRILL_CHANGE_CMD
 drill lag conversation "$T1" 1 --non-interactive >/dev/null 2>"$SANDBOX/e3.err"
 eq "lag conversation non-interactive without a change command: exit 64" "$?" "64"
-export P2_DRILL_CHANGE_CMD="printf '{\"type\":\"user\",\"sessionId\":\"$S1\",\"cwd\":\"$LPROJ\",\"message\":\"turn\"}\n' >>'$CFILE'"
+export P2_DRILL_CHANGE_CMD="bash '$SANDBOX/bin/fake-turn' 3"
+PROMPTS0="$(grep -c '"message":"prompt"' "$CFILE")"
 drill lag conversation "$T1" 3 --non-interactive --label conv-test >"$SANDBOX/lag-conv.out" 2>&1
-eq "lag conversation x3 (change command): exit 0" "$?" "0"
+eq "lag conversation x3 (fake turns): exit 0" "$?" "0"
 cat "$SANDBOX/lag-conv.out"
 eq "lag conversation: three measurement lines" "$(type_lines lag | jq -s '[.[] | select(.channel == "conversation")] | length')" "3"
-check "lag conversation: every lag within the conversation interval plus slack" bash -c '[ "$(jq -s "[.[] | select(.channel == \"conversation\")] | all(.[]; .lag_seconds != null and .lag_seconds <= 5)" <<<"$1")" = true ]' _ "$(type_lines lag)"
-check "lag conversation: the transcript was only appended to by the change command" bash -c '[ "$(grep -c turn "$1")" = 3 ]' _ "$CFILE"
+check "lag conversation: every lag measured from the turn end, within a few seconds" bash -c '[ "$(jq -s "[.[] | select(.channel == \"conversation\")] | all(.[]; .outcome == \"promoted\" and .lag_seconds != null and .lag_seconds <= 6 and .event.status == \"awaiting\")" <<<"$1")" = true ]' _ "$(type_lines lag)"
+eq "lag conversation: the turns were played by the change command (three prompts appended)" "$(($(grep -c '"message":"prompt"' "$CFILE") - PROMPTS0))" "3"
 unset P2_DRILL_CHANGE_CMD
 
-# the interactive mode: the operator makes one change, then presses enter
-IN="$SANDBOX/operator.in"
-mkfifo "$IN"
-bash "$DRILL" lag conversation "$T1" 1 --label interactive <"$IN" >"$SANDBOX/lag-int.out" 2>"$SANDBOX/lag-int.err" &
+# the interactive mode: the operator sends one prompt when the script says so
+unset P2_DRILL_CHANGE_CMD
+bash "$DRILL" lag conversation "$T1" 1 --label interactive </dev/null >"$SANDBOX/lag-int.out" 2>"$SANDBOX/lag-int.err" &
 INT=$!
-exec 7>"$IN"
-check "interactive: the script prompts and writes nothing before enter" wait_for 8 grep -q 'press enter' "$SANDBOX/lag-int.err"
-eq "interactive: no new measurement before the operator acts" "$(type_lines lag | jq -s '[.[] | select(.label == "interactive")] | length')" "0"
-printf '{"type":"user","sessionId":"%s","cwd":"%s","message":"operator turn"}\n' "$S1" "$LPROJ" >>"$CFILE"
-echo >&7
-exec 7>&-
-check "interactive: the measurement finishes" wait_for 20 bash -c '! kill -0 "$1" 2>/dev/null' _ "$INT"
+check "interactive: the script asks for ONE prompt and writes nothing itself" wait_for 15 grep -q 'send ONE prompt' "$SANDBOX/lag-int.err"
+eq "interactive: no measurement before the operator acts" "$(type_lines lag | jq -s '[.[] | select(.label == "interactive")] | length')" "0"
+bash "$SANDBOX/bin/fake-turn" 2
+check "interactive: the measurement finishes" wait_for 30 bash -c '! kill -0 "$1" 2>/dev/null' _ "$INT"
 wait "$INT"
 eq "interactive: exit 0" "$?" "0"
-eq "interactive: recorded as interactive" "$(type_lines lag | jq -rs '[.[] | select(.label == "interactive")] | .[0] | [.mode,.timed_out] | join(",")')" "interactive,false"
+eq "interactive: recorded as interactive, promoted" "$(type_lines lag | jq -rs '[.[] | select(.label == "interactive")] | .[0] | [.mode,.outcome,.timed_out] | join(",")')" "interactive,promoted,false"
 
-# a measurement with no change times out, is recorded and exits 1
-P2_DRILL_CHANGE_CMD=true drill lag conversation "$T1" 1 --non-interactive --label quiet --timeout 3 >/dev/null 2>"$SANDBOX/e4.err"
-eq "lag: a timeout exits 1" "$?" "1"
-check "lag: ...says so" grep -q 'no new generation within 3 s' "$SANDBOX/e4.err"
-eq "lag: ...and records timed_out with a null lag" "$(type_lines lag | jq -sc '[.[] | select(.label == "quiet")] | .[0] | [.timed_out,.lag_seconds]')" "[true,null]"
+# a turn that never comes, and a turn that changes nothing: both are recorded and exit 1
+P2_DRILL_CHANGE_CMD=true P2_DRILL_TURN_TIMEOUT=4 drill lag conversation "$T1" 1 --non-interactive --label noturn >/dev/null 2>"$SANDBOX/e4.err"
+eq "lag: a turn that never ends exits 1" "$?" "1"
+check "lag: ...says so" grep -q 'no promotion measured' "$SANDBOX/e4.err"
+eq "lag: ...and records timed_out with a null lag" "$(type_lines lag | jq -sc '[.[] | select(.label == "noturn")] | .[0] | [.timed_out,.lag_seconds,.outcome]')" '[true,null,"error"]'
+FAKE_TURN_QUIET=1 P2_DRILL_CHANGE_CMD="bash '$SANDBOX/bin/fake-turn' 1" drill lag conversation "$T1" 1 --non-interactive --label quiet --timeout 3 >/dev/null 2>"$SANDBOX/e5.err"
+eq "lag: a turn after which nothing was promoted exits 1" "$?" "1"
+eq "lag: ...recorded as a timeout after the event" "$(type_lines lag | jq -sc '[.[] | select(.label == "quiet")] | .[0] | [.timed_out,.lag_seconds,.outcome,(.event.status)]')" '[true,null,"timeout","awaiting"]'
 drill lag teleport "$T1" 1 >/dev/null 2>&1
 eq "lag: an unknown channel is a usage error" "$?" "64"
 drill lag source not-a-uuid 1 --allow-write-marker >/dev/null 2>&1
@@ -187,6 +197,27 @@ drill lag source "$T1" 0 --allow-write-marker >/dev/null 2>&1
 eq "lag: a zero count is a usage error" "$?" "64"
 drill lag source 00000000-0000-4000-8000-000000000000 1 --allow-write-marker >/dev/null 2>&1
 eq "lag: a thread that is not listed exits 1" "$?" "1"
+
+# =============================================================================
+# the -idle channels: no status event, so the safety pass is what promotes
+# =============================================================================
+for d in "$LSTATE_LOOP" "$ASTATE_LOOP"; do kill "$(loop_pid "$d")" 2>/dev/null; done
+check "idle: the loops stop" wait_for 8 bash -c '! kill -0 "$1" 2>/dev/null && ! kill -0 "$2" 2>/dev/null' _ "$(loop_pid "$LSTATE_LOOP")" "$(loop_pid "$ASTATE_LOOP")"
+(
+  export RW_THREADS_MIRROR_SAFETY_SECONDS=4 RW_THREADS_MIRROR_COALESCE_SECONDS=0.2
+  "$RW" threads mirror-loop --tmux-server-pid "$LSERVER" >/dev/null 2>&1 &
+  "$AUTH" threads mirror-loop --tmux-server-pid "$ASERVER" >/dev/null 2>&1 &
+)
+check "idle: loops with a 4 s safety pass are up" wait_for 8 bash -c '[ -n "$(cat "$1/pid" 2>/dev/null)" ] && [ -n "$(cat "$2/pid" 2>/dev/null)" ]' _ "$LSTATE_LOOP" "$ASTATE_LOOP"
+sleep 3
+drill lag source-idle "$T1" 1 --allow-write-marker --label idle-test >"$SANDBOX/lag-idle.out" 2>&1
+eq "lag source-idle: exit 0" "$?" "0"
+P2_DRILL_CHANGE_CMD="printf '{\"type\":\"user\",\"sessionId\":\"$S1\",\"cwd\":\"$LPROJ\",\"message\":\"outside any turn\"}\n' >>'$CFILE'" \
+  drill lag conversation-idle "$T1" 1 --non-interactive --label idle-test >>"$SANDBOX/lag-idle.out" 2>&1
+eq "lag conversation-idle: exit 0" "$?" "0"
+cat "$SANDBOX/lag-idle.out"
+eq "idle: both are recorded from the change, with no turn event" "$(type_lines lag | jq -sc '[.[] | select(.label == "idle-test")] | map([.channel, .outcome, .event]) ')" '[["source-idle","promoted",null],["conversation-idle","promoted",null]]'
+check "idle: promoted within the (4 s) safety pass plus a pass" bash -c '[ "$(jq -s "[.[] | select(.label == \"idle-test\")] | all(.[]; .lag_seconds > 0 and .lag_seconds <= 14)" <<<"$1")" = true ]' _ "$(type_lines lag)"
 
 # a snapshot that sees a thread error and a rejected generation reports them in summary
 mkdir -p "$L_STATE/mirrors/conversations/$T1/rejected/stale-1"
@@ -200,9 +231,10 @@ rm -rf "$L_STATE/mirrors/conversations/$T1/rejected"
 drill summary >"$SANDBOX/summary.out"
 eq "summary: exit 0" "$?" "0"
 cat "$SANDBOX/summary.out"
-check "summary: source row with count, max and p95" grep -Eq '^lag  source	src-test	measurements=2	ok=2	timed_out=0	max=[0-9.]+ s	p95=[0-9.]+ s$' "$SANDBOX/summary.out"
-check "summary: conversation row" grep -Eq '^lag  conversation	conv-test	measurements=3	ok=3	timed_out=0	max=[0-9.]+ s	p95=[0-9.]+ s$' "$SANDBOX/summary.out"
-check "summary: the timed-out measurement shows in its row" grep -Eq '^lag  conversation	quiet	measurements=1	ok=0	timed_out=1	max=- s	p95=- s$' "$SANDBOX/summary.out"
+check "summary: source row with count, max and p95" grep -Eq '^lag  source	src-test	measurements=2	ok=2	timed_out=0	before_event=0	max=[0-9.]+ s	p95=[0-9.]+ s$' "$SANDBOX/summary.out"
+check "summary: conversation row" grep -Eq '^lag  conversation	conv-test	measurements=3	ok=3	timed_out=0	before_event=0	max=[0-9.]+ s	p95=[0-9.]+ s$' "$SANDBOX/summary.out"
+check "summary: the idle rows" grep -Eq '^lag  source-idle	idle-test	measurements=1	ok=1	timed_out=0	before_event=0	max=[0-9.]+ s	p95=[0-9.]+ s$' "$SANDBOX/summary.out"
+check "summary: the timed-out measurement shows in its row" grep -Eq '^lag  conversation	quiet	measurements=1	ok=0	timed_out=1	before_event=0	max=- s	p95=- s$' "$SANDBOX/summary.out"
 check "summary: lists the timeout under errors" grep -q 'lag   .* quiet conversation thread=.* iteration=1: ' "$SANDBOX/summary.out"
 check "summary: lists the list error of the broken snapshot" grep -q 'snap  .* broken: rw threads list --json exited 1' "$SANDBOX/summary.out"
 check "summary: lists the rejected generation" grep -q 'with-rejection rejected generations on this host: source=0 conversation=1' "$SANDBOX/summary.out"
@@ -212,6 +244,6 @@ eq "summary --label: no unrelated errors" "$(tail -n1 "$SANDBOX/summary2.out")" 
 P2_DRILL_LOG="$SANDBOX/absent.jsonl" drill summary >"$SANDBOX/summary3.out"
 eq "summary: an empty log is reported, exit 0" "$?/$(cat "$SANDBOX/summary3.out")" "0/no measurements in $SANDBOX/absent.jsonl"
 check "the whole log is JSON lines" bash -c 'jq -e . "$1" >/dev/null' _ "$LOGF"
-eq "the log never contained transcript or env text" "$(grep -c 'SECRET\|operator turn' "$LOGF")" "0"
+eq "the log never contained transcript, assistant message or env text" "$(grep -c 'SECRET\|operator turn\|Awaiting your input' "$LOGF")" "0"
 
 finish

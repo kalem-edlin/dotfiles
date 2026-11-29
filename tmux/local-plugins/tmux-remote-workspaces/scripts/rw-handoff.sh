@@ -51,6 +51,10 @@ ADAPTERS_DIR="${RW_ADAPTERS_DIR:-$SCRIPT_DIR/../libexec/adapters}"
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=roots.sh
 source "$SCRIPT_DIR/roots.sh"
+# shellcheck source=threads-mode.sh
+source "$SCRIPT_DIR/threads-mode.sh"
+# RW_THREADS_BIN: test seam for the thread-mirroring CLI (tests/test_agent_flow.sh).
+THREADS_BIN="${RW_THREADS_BIN:-$SCRIPT_DIR/../libexec/threads/rwthreads.py}"
 
 rw_need_jq
 rw_config_valid || rw_die "config.json ($RW_CONFIG_FILE) is invalid"
@@ -357,6 +361,14 @@ for i in "${!pane_lines[@]}"; do
     exit 1
   fi
 done
+
+# Thread mirroring (shadow mode only): the agents' last writes are on disk
+# now, so ask this host's mirror loop for a pass over its threads. Detached
+# and never waited for; in `off` nothing runs besides the mode read, which
+# creates nothing. Handoff behavior is otherwise unchanged.
+if [ "$(CONFIG_FILE="$RW_CONFIG_FILE" threads_mode)" = "shadow" ]; then
+  (nohup "$THREADS_BIN" mirror-kick --reason handoff </dev/null >/dev/null 2>&1 &)
+fi
 
 # ---------------------------------------------------------------------------
 # 4. One sync of the root

@@ -1,46 +1,57 @@
-"""mirror_loop -- the per-host mirror scheduler and retention (P2, W6).
+"""mirror_loop -- the per-host mirror scheduler and retention (P2, W6; event
+driven since 2026-11-28).
 
 Plan: docs/tasks/remote-thread-mirroring-p2-plan.md, "Scheduling and client
-protocol", "Eligibility, cap, notices, and retention", work unit W6.
+protocol", "Eligibility, cap, notices, and retention", work unit W6; the
+trigger set is Kalem's 2026-11-28 decision in
+docs/tasks/remote-thread-mirroring.md.
 
 `rw threads mirror-loop [--tmux-server-pid <pid>] [--once]` is the one
 long-lived process per host state namespace (shadow mode only, any host,
 including the authority). It never blocks provider hooks or status ingest: it
 is a separate process that only calls the generation code of W3 (sources) and
 W5 (conversations) and the transport of W1 (push to / pull from the
-authority). Per pass:
+authority).
 
-  1. reconcile      mirror_store.reconcile (staging of dead processes, orphan
-                    generations on the authority, stale current.json)
-  2. threads        the authority reads its own store; any other host reads
-                    its local feed.json (the W7 client keeps it), falling back
-                    to ONE relayed `rw threads list --json`; with neither the
-                    pass is skipped quietly.
-  3. conversations  every locally controlled hot thread (mirror_conv
-                    .eligibility) at least every RW_THREADS_MIRROR_CONV_SECONDS
-                    (8, so promotion lands inside the 10 s bound); a thread whose transcript did not change since its
-                    last successful snapshot costs one stat(2), not a copy.
-  4. sources        one capture per root (the thread holding the worktree
-                    lock) at least every RW_THREADS_MIRROR_SOURCE_SECONDS (25, for
-                    the 30 s bound),
-                    earlier when Watchman reports a settled idle burst.
-  5. pulls          non-authority host only: hot threads controlled elsewhere
-                    are pulled from the authority at the same cadences (the
-                    authority never connects to the laptop).
-  6. archive        mirror_conv.archive_seed in small chunks until complete.
-  7. retention      prune_mirrors, throttled in the daemon.
+Nothing runs on a timer except one slow safety pass. A thread mirrors when
+
+  status     a committed status event (a turn ended or started) calls
+             `kick(env, thread_ids, "status")` from `process-spool`: that
+             thread's conversation and its root are mirrored (only those this
+             host controls)
+  feed       the laptop client accepted a new control revision (or a new
+             connection): pull what the authority holds that this host does
+             not (non-authority hosts only)
+  sleep      the laptop is going to sleep (best effort, see PowerListener):
+             one pass over every locally controlled thread, at once
+  wake       the laptop woke (the same listener, or wall-clock time jumping
+             ahead of monotonic time): reconcile, then a full pass with pulls
+  handoff    `rw handoff` stopped the local agents (rw-handoff.sh calls
+             `mirror-kick --reason handoff`); P3's `take` must do the same
+  safety     a full pass every safety_pass_seconds (default 120), and one when
+             the loop starts. This is what covers a change made outside any
+             turn.
+  retry      after a pass found the authority unreachable: 15, 30, 60 s, then
+             every 60 s (a reconnect's feed kick retries at once)
+
+`kick` writes one small request file into mirror-loop/kicks/ and writes one
+byte to every FIFO in mirror-loop/waiters/ (the loop holds one); it never
+raises, spawns or waits. The loop blocks in select(2) on that FIFO and on the
+power listener's stdout, with a timeout equal to the next real deadline
+(safety pass, archive chunk, reconcile, retry, listener restart). After a
+wake-up it waits until the oldest request is RW_THREADS_MIRROR_COALESCE_SECONDS
+(1 s) old, so the Stop hook's transcript write settles and back-to-back
+events merge, then runs ONE pass over the union. Requests left by an earlier
+run are consumed at start.
+
+Pass shapes: a status/handoff/sleep kick is a local pass (conversation and
+source capture of the named threads, or of every local thread); a feed kick is
+a pull pass; wake and safety are full passes (local and pulls); a conversation
+whose transcript did not change since its last snapshot costs one stat(2).
 
 Failure handling: an unreachable authority, a retry or a rejected promotion
 only schedules the next attempt; nothing is deleted and previous current
 pointers never move. A pass never raises.
-
-Watchman is optional. When a binary is found, one persistent `watchman -j`
-process per locally controlled root holds a `subscribe` with `settle`
-(RW_THREADS_MIRROR_SETTLE_MS, default 2000). A settled notification schedules
-that root's source pass early (no more than every 2 s). Watchman errors, exit,
-`is_fresh_instance` or absence change nothing: the periodic pass always stays.
-The main loop blocks in select(2) on the Watchman pipes with a timeout equal
-to the next deadline (a scheduler, not a status watch).
 
 Retention (D1): see prune_mirrors.
 
@@ -72,15 +83,31 @@ msrc: Any = None  # mirror_source
 mr: Any = None  # mirror_rules
 
 USAGE = "mirror-loop [--tmux-server-pid <pid>] [--once]"
+KICK_USAGE = "mirror-kick [--thread <id>]... [--reason <reason>]"
 PRUNE_USAGE = "prune-mirrors [--now <epoch>] [--json]"
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-DEFAULT_CONV_SECONDS = 8.0  # D3 bound 10 s minus capture and push time
-DEFAULT_SOURCE_SECONDS = 25.0  # D3 bound 30 s minus capture and push time
-DEFAULT_SETTLE_MS = 2000
-WATCH_MIN_GAP = 2.0
-WATCH_EXCLUDED_DIRS = (".git", "node_modules", "DerivedData", ".venv")
+REASON_RE = re.compile(r"^[a-z][a-z0-9_-]{0,23}$")
 LOG_CAP_BYTES = 256 * 1024
+KICK_CAP = 256          # request files kept; more fall back to one "overflow" full pass
+KICK_MAX_THREADS = 32   # thread ids in one request; more mean "every thread"
+KICK_TMP_GRACE = 60.0   # a leftover .tmp request older than this is removed
+DEFAULT_COALESCE_SECONDS = 1.0
+DEFAULT_CLOCK_JUMP_SECONDS = 30.0
+DEFAULT_RETRY_SECONDS = 15.0
+DEFAULT_POWER_RETRY_SECONDS = 60.0
+DEFAULT_WAKE_DEDUP_SECONDS = 10.0
+RETRY_CAP_SECONDS = 60.0
+
+# What each trigger asks for. Unknown reasons (a manual `mirror-kick`) are
+# local passes.
+KICK_KINDS = {
+    "status": "local", "handoff": "local", "sleep": "local",
+    "feed": "pull",
+    "start": "full", "safety": "full", "retry": "full",
+    "wake": "wake",
+}
+TRIGGER_KEYS = ("status", "feed", "sleep", "wake", "handoff", "safety", "retry", "start")
 
 
 # ---------------------------------------------------------------------------
@@ -98,11 +125,12 @@ def _fenv(name, default, minimum=0.0):
 
 class Settings:
     def __init__(self, env):
-        self.conv = _fenv("RW_THREADS_MIRROR_CONV_SECONDS", DEFAULT_CONV_SECONDS)
-        self.source = _fenv("RW_THREADS_MIRROR_SOURCE_SECONDS", DEFAULT_SOURCE_SECONDS)
-        self.settle_ms = int(_fenv("RW_THREADS_MIRROR_SETTLE_MS", DEFAULT_SETTLE_MS))
-        self.watch_gap = _fenv("RW_THREADS_MIRROR_WATCH_GAP_SECONDS", WATCH_MIN_GAP)
-        self.watch_retry = _fenv("RW_THREADS_MIRROR_WATCH_RETRY_SECONDS", 60.0)
+        self.safety = _fenv("RW_THREADS_MIRROR_SAFETY_SECONDS", float(env.safety_pass_seconds))
+        self.coalesce = _fenv("RW_THREADS_MIRROR_COALESCE_SECONDS", DEFAULT_COALESCE_SECONDS, minimum=-1.0)
+        self.clock_jump = _fenv("RW_THREADS_MIRROR_CLOCK_JUMP_SECONDS", DEFAULT_CLOCK_JUMP_SECONDS)
+        self.wake_dedup = _fenv("RW_THREADS_MIRROR_WAKE_DEDUP_SECONDS", DEFAULT_WAKE_DEDUP_SECONDS, minimum=-1.0)
+        self.retry = _fenv("RW_THREADS_MIRROR_RETRY_SECONDS", DEFAULT_RETRY_SECONDS)
+        self.power_retry = _fenv("RW_THREADS_MIRROR_POWER_RETRY_SECONDS", DEFAULT_POWER_RETRY_SECONDS)
         self.archive_budget = _fenv("RW_THREADS_MIRROR_ARCHIVE_BUDGET_SECONDS", 1.0)
         self.archive_retry = _fenv("RW_THREADS_MIRROR_ARCHIVE_RETRY_SECONDS", 60.0)
         self.prune_every = _fenv("RW_THREADS_MIRROR_PRUNE_SECONDS", 300.0)
@@ -110,14 +138,6 @@ class Settings:
         self.force_conv = _fenv("RW_THREADS_MIRROR_FORCE_SECONDS", 300.0)
         hb = float(env.client_heartbeat_seconds)
         self.feed_stale = _fenv("RW_THREADS_MIRROR_FEED_STALE_SECONDS", max(3.0 * hb, 120.0))
-
-
-def watchman_binary():
-    """RW_THREADS_WATCHMAN_BIN (a path, or `none` to disable), else PATH."""
-    v = os.environ.get("RW_THREADS_WATCHMAN_BIN")
-    if v is not None:
-        return None if v in ("", "none", "off") else v
-    return shutil.which("watchman")
 
 
 # ---------------------------------------------------------------------------
@@ -212,149 +232,254 @@ def fetch_source_facts(env, tid):
 
 
 # ---------------------------------------------------------------------------
-# watchman
+# kicks: ask the loop for a pass (no process, no blocking)
 # ---------------------------------------------------------------------------
 
 
-class Watchers:
-    """One persistent `watchman -j` per watched root (the documented CLI takes
-    a single JSON command on stdin, so a process per root keeps every
-    subscription independent). Any trouble marks that root failed for a
-    while; the periodic pass never depends on it."""
+def kicks_dir(env):
+    return os.path.join(env.mirror_loop_dir(), "kicks")
 
-    def __init__(self, binary, cfg):
-        self.binary = binary
+
+def waiters_dir(env):
+    return os.path.join(env.mirror_loop_dir(), "waiters")
+
+
+def _valid_tid(value):
+    try:
+        rt._safe_thread_id(value)
+    except (ValueError, TypeError, AttributeError):
+        return False
+    return True
+
+
+def kick(env, thread_ids, reason):
+    """Ask this host's mirror loop for a pass over `thread_ids` (None or []
+    for every thread controlled here). Writes one request file atomically
+    into mirror-loop/kicks/, then one byte to every waiter FIFO of the loop.
+    Never raises, never spawns a process, never waits; creates only the kicks
+    directory (and the state parents it needs). Shadow mode only. With no loop
+    running the request waits for the next one to start (it consumes leftovers).
+    A directory at KICK_CAP requests collapses into one `overflow` request for
+    a full pass."""
+    try:
+        if getattr(env, "mode", None) != "shadow":
+            return None
+        if not isinstance(reason, str) or not REASON_RE.match(reason):
+            reason = "manual"
+        ids = []
+        for t in thread_ids or []:
+            if _valid_tid(t) and t not in ids:
+                ids.append(t)
+        if thread_ids and not ids:
+            ids = None  # nothing usable was named: mirror everything
+        if ids is not None and len(ids) > KICK_MAX_THREADS:
+            ids = None
+        directory = kicks_dir(env)
+        rt.private_dir(directory)
+        count = sum(1 for n in os.listdir(directory) if n.endswith(".kick"))
+        now_ns = time.time_ns()
+        if count >= KICK_CAP:
+            path = os.path.join(directory, "overflow-all.kick")
+            body = {"reason": "safety", "threads": None, "at_ns": now_ns}
+        else:
+            who = "all" if not ids else (ids[0] if len(ids) == 1 else "multi")
+            path = os.path.join(directory, "%020d-%s-%s.kick" % (now_ns, reason, who))
+            body = {"reason": reason, "threads": ids or None, "at_ns": now_ns}
+        rt.write_atomic(path, (json.dumps(body, sort_keys=True) + "\n").encode("ascii"))
+        rt.notify_waiters(None, waiters_dir(env))
+    except Exception:  # noqa: BLE001 -- a kick must never disturb its caller
+        return None
+    return None
+
+
+def cmd_mirror_kick(env, args):
+    """`rw threads mirror-kick [--thread <id>]... [--reason <r>]`: kick and
+    exit 0 (the loop does the work; with none running the request waits)."""
+    ids, reason = [], "manual"
+    i = 0
+    while i < len(args):
+        if args[i] == "--thread" and i + 1 < len(args):
+            if not _valid_tid(args[i + 1]):
+                return rt.usage_error(KICK_USAGE)
+            ids.append(args[i + 1])
+            i += 2
+        elif args[i] == "--reason" and i + 1 < len(args):
+            if not REASON_RE.match(args[i + 1]):
+                return rt.usage_error(KICK_USAGE)
+            reason = args[i + 1]
+            i += 2
+        else:
+            return rt.usage_error(KICK_USAGE)
+    kick(env, ids, reason)
+    return 0
+
+
+def _kick_ns(name):
+    head = name.split("-", 1)[0]
+    return int(head) if head.isdigit() else None
+
+
+# ---------------------------------------------------------------------------
+# the power listener (laptop sleep and wake, best effort)
+# ---------------------------------------------------------------------------
+
+
+class PowerListener:
+    """One child process that prints `sleep` and `wake` lines (and a `tick`
+    every so often, so it notices a closed pipe and exits). The default is
+    power-events.js (JXA, NSWorkspace sleep/wake notifications, which need no
+    acknowledgement and so cannot delay sleep), started on a non-authority
+    darwin host. RW_THREADS_POWER_EVENTS_CMD replaces it (a command line run
+    with `sh -c`) or, as `none`, turns it off. A listener that exits is
+    restarted after RW_THREADS_MIRROR_POWER_RETRY_SECONDS. The loop never
+    depends on it: the safety pass and the wall-clock jump check cover its
+    absence."""
+
+    def __init__(self, env, cfg):
         self.cfg = cfg
-        self.procs = {}   # root_abs -> {"proc", "fd", "buf"}
-        self.retry_at = {}
-        self.events = 0
-        self.failures = 0
+        self.argv = self.command(env)
+        self.proc = None
+        self.fd = None
+        self.buf = b""
+        self.retry_at = 0.0
+        self.state = "disabled" if self.argv is None else "stopped"
+        self.counts = {"sleep": 0, "wake": 0, "tick": 0, "starts": 0}
+        self.last = None
+        self.last_at = None
 
-    def fds(self):
-        return [w["fd"] for w in self.procs.values()]
+    @staticmethod
+    def command(env):
+        v = os.environ.get("RW_THREADS_POWER_EVENTS_CMD")
+        if v is not None:
+            return None if v.strip() in ("", "none", "off") else ["/bin/sh", "-c", v]
+        if env.is_authority() or sys.platform != "darwin":
+            return None
+        osa = "/usr/bin/osascript"
+        script = os.path.join(os.path.dirname(os.path.realpath(__file__)), "power-events.js")
+        if not (os.access(osa, os.X_OK) and os.path.isfile(script)):
+            return None
+        return [osa, "-l", "JavaScript", script]
 
-    def sync(self, wanted):
-        for root in list(self.procs):
-            if root not in wanted:
-                self._stop(root)
-        now = time.monotonic()
-        started = 0
-        for root in sorted(wanted):
-            if root not in self.procs and now >= self.retry_at.get(root, 0):
-                if started >= 2:  # watch-project can take seconds: never stall the deadlines for long
-                    break
-                started += 1
-                self._start(root)
+    def due(self, now):
+        return self.argv is not None and self.proc is None and now >= self.retry_at
 
-    def _start(self, root):
-        try:
-            p = subprocess.run([self.binary, "watch-project", root], stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
-            info = json.loads(p.stdout.decode("utf-8", "replace") or "{}") if p.returncode == 0 else {}
-        except (OSError, subprocess.TimeoutExpired, ValueError):
-            info = None
-        if not isinstance(info, dict) or "error" in info:
-            self._fail(root)
+    def start(self, now):
+        if not self.due(now):
             return
-        watch = info.get("watch") if isinstance(info.get("watch"), str) else root
-        sub = {
-            "expression": ["not", ["anyof"] + [["dirname", d] for d in WATCH_EXCLUDED_DIRS]],
-            "fields": ["name"], "settle": self.cfg.settle_ms, "empty_on_fresh_instance": True,
-        }
-        if isinstance(info.get("relative_path"), str) and info["relative_path"]:
-            sub["relative_root"] = info["relative_path"]
         try:
-            proc = subprocess.Popen(
-                [self.binary, "--no-pretty", "--persistent", "--server-encoding=json", "--output-encoding=json", "-j"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            proc.stdin.write((json.dumps(["subscribe", watch, "rw-mirror", sub]) + "\n").encode("utf-8"))
-            proc.stdin.flush()
+            self.proc = subprocess.Popen(
+                self.argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                close_fds=True, start_new_session=True)
+            self.fd = self.proc.stdout.fileno()
+            os.set_blocking(self.fd, False)
+            self.buf = b""
+            self.state = "running"
+            self.counts["starts"] += 1
         except (OSError, ValueError):
-            self._fail(root)
-            return
-        self.procs[root] = {"proc": proc, "fd": proc.stdout.fileno(), "buf": b""}
+            self.proc = None
+            self.fd = None
+            self.state = "failed"
+            self.retry_at = now + self.cfg.power_retry
 
-    def _stop(self, root):
-        w = self.procs.pop(root, None)
-        if w is None:
+    def _closed(self, now):
+        proc = self.proc
+        self.proc = None
+        self.fd = None
+        self.state = "exited"
+        self.retry_at = now + self.cfg.power_retry
+        if proc is not None:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=1)
+
+    def read(self, now):
+        """Consume what is readable. -> ["sleep" | "wake", ...] in order."""
+        events = []
+        if self.fd is None:
+            return events
+        try:
+            chunk = os.read(self.fd, 4096)
+        except (BlockingIOError, InterruptedError):
+            return events
+        except OSError:
+            chunk = b""
+        if not chunk:
+            self._closed(now)
+            return events
+        self.buf += chunk
+        while b"\n" in self.buf:
+            line, self.buf = self.buf.split(b"\n", 1)
+            word = line.decode("utf-8", "replace").strip().lower()
+            if word in ("sleep", "wake"):
+                events.append(word)
+                self.counts[word] += 1
+                self.last = word
+                self.last_at = rt.iso(rt.now_ts())
+            elif word == "tick":
+                self.counts["tick"] += 1
+        if len(self.buf) > 65536:
+            self.buf = b""
+        return events
+
+    def stop(self):
+        proc, self.proc, self.fd = self.proc, None, None
+        if proc is None:
             return
-        proc = w["proc"]
         with contextlib.suppress(OSError):
-            proc.stdin.close()
-        with contextlib.suppress(OSError):
-            proc.terminate()
+            os.killpg(proc.pid, signal.SIGTERM)
         try:
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             with contextlib.suppress(OSError):
-                proc.kill()
-            proc.wait()
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=2)
         with contextlib.suppress(OSError):
             proc.stdout.close()
 
-    def _fail(self, root):
-        self.failures += 1
-        self._stop(root)
-        self.retry_at[root] = time.monotonic() + self.cfg.watch_retry
+    def signature(self):
+        return (self.state, self.counts["starts"])
 
-    def read(self, ready):
-        """Consume readable pipes. -> set of root_abs with a settled change."""
-        settled = set()
-        for root, w in list(self.procs.items()):
-            if w["fd"] not in ready:
-                continue
-            try:
-                chunk = os.read(w["fd"], 65536)
-            except OSError as e:
-                if e.errno in (errno.EAGAIN, errno.EINTR):
-                    continue
-                chunk = b""
-            if not chunk:
-                self._fail(root)
-                continue
-            objs, bad = self._parse(w, chunk)
-            if bad:
-                self._fail(root)
-                continue
-            for obj in objs:
-                if not isinstance(obj, dict):
-                    continue
-                if "error" in obj:
-                    self._fail(root)
-                    break
-                if not obj.get("subscription") or obj.get("is_fresh_instance"):
-                    continue  # acks, logs, the baseline and recrawls: the periodic pass covers them
-                if obj.get("files"):
-                    self.events += 1
-                    settled.add(root)
-        return settled
+    def status(self):
+        return {"state": self.state, "pid": self.proc.pid if self.proc is not None else None,
+                "sleeps": self.counts["sleep"], "wakes": self.counts["wake"], "ticks": self.counts["tick"],
+                "starts": self.counts["starts"], "last_event": self.last, "last_event_at": self.last_at}
 
-    @staticmethod
-    def _parse(w, chunk):
-        """Every complete JSON document in the pipe so far (one per line or
-        pretty-printed), keeping a partial tail for the next read.
-        -> (documents, protocol_error)."""
-        text = (w["buf"] + chunk).decode("utf-8", "replace")
-        dec = json.JSONDecoder()
-        objs = []
-        while True:
-            text = text.lstrip()
-            if not text:
-                break
-            if text[0] not in "{[":
-                return objs, True  # not the JSON protocol at all
-            try:
-                obj, end = dec.raw_decode(text)
-            except ValueError:
-                break  # incomplete: wait for more
-            objs.append(obj)
-            text = text[end:]
-        w["buf"] = text.encode("utf-8", "replace")
-        return objs, len(w["buf"]) > (4 << 20)
 
-    def close(self):
-        for root in list(self.procs):
-            self._stop(root)
+# ---------------------------------------------------------------------------
+# what one pass covers
+# ---------------------------------------------------------------------------
+
+
+class Plan:
+    """The union of the triggers collected for one pass."""
+
+    def __init__(self):
+        self.local_all = False   # every locally controlled thread
+        self.threads = set()     # only these (ignored when local_all)
+        self.pull = False        # pulls from the authority (non-authority host)
+        self.reconcile = False
+        self.reasons = set()
+
+    def add(self, reason, threads=None):
+        self.reasons.add(reason)
+        kind = KICK_KINDS.get(reason, "local")
+        if kind in ("local", "full", "wake"):
+            if kind == "local" and threads:
+                self.threads.update(threads)
+            else:
+                self.local_all = True
+        if kind in ("pull", "full", "wake"):
+            self.pull = True
+        if kind == "wake":
+            self.reconcile = True
+
+    def empty(self):
+        return not (self.local_all or self.threads or self.pull or self.reconcile)
+
+    def full(self):
+        return self.local_all and self.pull
 
 
 # ---------------------------------------------------------------------------
@@ -370,17 +495,18 @@ class Loop:
         self.authority = env.is_authority()
         self.conv_seen = {}      # thread_id -> (epoch, (size, mtime_ns), monotonic)
         self.lock_holder = {}    # root_id -> thread_id that last held the lock for us
-        self.last_src = {}       # root_id -> monotonic of the last capture attempt
-        self.early = {}          # root_id -> monotonic when an early pass may run
-        self.root_abs = {}       # root_id -> absolute path of a locally watched root
         self.passes = 0
         self.last = {}           # last results, for status.json
+        self.last_pass = None    # {"reasons", "seconds", "at"}
         self.archive_done = False
         self.archive_next = 0.0
         self.last_prune = 0.0
         self.last_reconcile = 0.0
         self.unreachable = False  # set by the first unreachable result of a pass
         self.started = rt.iso(rt.now_ts())
+        self.triggers = {k: 0 for k in TRIGGER_KEYS}
+        self.last_trigger = None
+        self.power = None
 
     # --- logging / status -------------------------------------------------
     def log(self, msg):
@@ -397,15 +523,21 @@ class Loop:
             finally:
                 os.close(fd)
 
-    def write_status(self, watch):
+    def count(self, reasons):
+        now = rt.iso(rt.now_ts())
+        for r in sorted(reasons):
+            key = r if r in self.triggers else "other"
+            self.triggers[key] = self.triggers.get(key, 0) + 1
+            self.last_trigger = {"reason": r, "at": now}
+
+    def write_status(self):
         with contextlib.suppress(OSError):
             rt.write_private_json(os.path.join(self.env.mirror_loop_dir(), "status.json"), {
                 "pid": os.getpid(), "host": self.host, "started_at": self.started,
                 "updated_at": rt.iso(rt.now_ts()), "passes": self.passes,
-                "watch": {"mode": "watchman" if watch is not None else "periodic",
-                          "roots": len(watch.procs) if watch is not None else 0,
-                          "events": watch.events if watch is not None else 0,
-                          "failures": watch.failures if watch is not None else 0},
+                "triggers": self.triggers, "last_trigger": self.last_trigger,
+                "power": self.power.status() if self.power is not None else {"state": "disabled"},
+                "last_pass": self.last_pass,
                 "archive_done": self.archive_done, "last": self.last})
 
     # --- reconcile ----------------------------------------------------------
@@ -419,9 +551,9 @@ class Loop:
         return res
 
     # --- conversations ------------------------------------------------------
-    def conv_pass(self, threads):
-        """-> {thread_id: result} for threads this host controls, plus
-        "pull:<thread_id>" entries."""
+    def conv_pass(self, threads, local=True, pull=True, only=None):
+        """-> {thread_id: result} for threads this host controls (all of them,
+        or only `only`), plus "pull:<thread_id>" entries."""
         out = {}
         now = rt.now_ts()
         for t in threads:
@@ -429,8 +561,9 @@ class Loop:
             if mc.eligibility(self.env, t, now) is None:
                 continue
             if t.get("controller") == self.host:
-                out[tid] = self._conv_one(t)
-            elif not self.authority:
+                if local and (only is None or tid in only):
+                    out[tid] = self._conv_one(t)
+            elif pull and not self.authority:
                 res = self._pull(t, "conversation", tid, "conversation")
                 if res is not None:
                     out["pull:" + tid] = res
@@ -475,10 +608,11 @@ class Loop:
         return res
 
     # --- sources ------------------------------------------------------------
-    def src_pass(self, threads, only=None):
+    def src_pass(self, threads, local=True, pull=True, only_roots=None):
         """One capture per root (the thread holding the worktree lock), then
-        pulls for roots held elsewhere. `only` limits captures to those
-        root ids (an early, Watchman-triggered pass) and skips pulls."""
+        pulls for roots held elsewhere. `only_roots` limits captures to those
+        root ids (a status kick). With local=False (a feed kick) a root this
+        host captures last time is not pulled."""
         out = {}
         now = rt.now_ts()
         by_root = {}
@@ -488,13 +622,12 @@ class Loop:
                 continue
             by_root.setdefault(rid, []).append(t)
         elig_cache = {}
-        self.root_abs = {}
         for rid in sorted(by_root):
             rows = sorted(by_root[rid], key=lambda r: r.get("last_activity_at") or "", reverse=True)
             rows.sort(key=lambda r: r.get("status") != "working")
             root = rows[0]["root"]
-            local = [r for r in rows if r.get("controller") == self.host]
-            if local:
+            mine = [r for r in rows if r.get("controller") == self.host]
+            if mine:
                 if root not in elig_cache:
                     try:
                         elig_cache[root] = bool(mr.eligibility(self.env, root).get("status_only"))
@@ -503,16 +636,16 @@ class Loop:
                 if elig_cache[root]:
                     out[rid] = "status_only"
                     continue
-                self.root_abs[rid] = os.path.join(os.path.realpath(self.env.home), root)
-            if only is not None and rid not in only:
+            if only_roots is not None and rid not in only_roots:
                 continue
             done = False
-            if local:
-                res = self._capture_root(rid, local)
+            if mine and local:
+                res = self._capture_root(rid, mine)
                 if res is not None:
                     out[rid] = res
                     done = True
-            if not done and not self.authority and only is None:
+            held_here = bool(mine) and self.lock_holder.get(rid) in {r["thread_id"] for r in mine}
+            if not done and pull and not self.authority and not (not local and held_here):
                 foreign = [r for r in rows if r.get("controller") != self.host]
                 if foreign:
                     res = self._pull(foreign[0], "root", rid, "source")
@@ -542,7 +675,6 @@ class Loop:
             if thread.get("worktree_lock") != rid:
                 continue
             self.lock_holder[rid] = tid
-            self.last_src[rid] = time.monotonic()
             try:
                 status, detail = msrc.capture_source(self.env, thread, facts=facts)
             except Exception as e:  # noqa: BLE001
@@ -603,22 +735,38 @@ class Loop:
             self.archive_next = time.monotonic() + self.cfg.archive_retry
         return res
 
-    # --- one full pass -------------------------------------------------------
-    def full_pass(self, kinds=("conv", "src"), only=None):
+    # --- one pass over a plan -------------------------------------------------
+    def run_plan(self, plan):
+        """-> (summary, threads). Counts the plan's triggers."""
+        started = time.monotonic()
+        if plan.reconcile:
+            self.reconcile()
         self.unreachable = False
-        summary = {}
+        summary = {"reasons": sorted(plan.reasons)}
         threads, source = load_threads(self.env, self.cfg)
         if threads is None:
             summary["skipped"] = "no thread data"
         else:
             summary["threads_from"] = source
-            if "conv" in kinds:
-                summary["conversations"] = self.conv_pass(threads)
-            if "src" in kinds:
-                summary["sources"] = self.src_pass(threads, only)
+            local = plan.local_all or bool(plan.threads)
+            only = set(plan.threads) if (plan.threads and not plan.local_all) else None
+            only_roots = None
+            if only is not None:
+                only_roots = {t["root_id"] for t in threads if t["thread_id"] in only and t.get("root_id")}
+            if local or plan.pull:
+                summary["conversations"] = self.conv_pass(threads, local, plan.pull, only)
+                summary["sources"] = self.src_pass(threads, local, plan.pull, only_roots)
         self.passes += 1
         self.last = summary
+        self.count(plan.reasons)
+        self.last_pass = {"reasons": sorted(plan.reasons), "seconds": round(time.monotonic() - started, 3),
+                          "at": rt.iso(rt.now_ts())}
         return summary, threads
+
+    def full_pass(self):
+        plan = Plan()
+        plan.add("safety")
+        return self.run_plan(plan)
 
     def maybe_prune(self, threads, force=False):
         now = time.monotonic()
@@ -632,6 +780,65 @@ class Loop:
         except Exception as e:  # noqa: BLE001
             self.log("prune: %s" % e)
             return None
+
+    # --- kick requests ---------------------------------------------------------
+    def take_kicks(self, wait=True):
+        """Read and delete every request in mirror-loop/kicks/, after waiting
+        until the oldest is `coalesce` seconds old (so the Stop hook's
+        transcript write settles and back-to-back events merge).
+        -> [(reason, thread_ids or None)]."""
+        directory = kicks_dir(self.env)
+
+        def names():
+            try:
+                return sorted(n for n in os.listdir(directory) if n.endswith(".kick"))
+            except OSError:
+                return []
+
+        found = names()
+        if found and wait and self.cfg.coalesce > 0:
+            stamps = [s for s in (_kick_ns(n) for n in found) if s is not None]
+            oldest = min(stamps) / 1e9 if stamps else time.time()
+            delay = min(self.cfg.coalesce, oldest + self.cfg.coalesce - time.time())
+            if delay > 0:
+                time.sleep(delay)
+            found = names()
+        out = []
+        for n in found:
+            path = os.path.join(directory, n)
+            try:
+                with open(path, "rb") as f:
+                    raw = f.read(65536)
+                os.unlink(path)
+            except OSError:
+                continue
+            try:
+                body = json.loads(raw.decode("utf-8", "replace"))
+            except ValueError:
+                body = None
+            if not isinstance(body, dict):
+                out.append(("safety", None))  # unreadable request: be safe, mirror everything
+                continue
+            reason = body.get("reason") if isinstance(body.get("reason"), str) and REASON_RE.match(body["reason"]) else "manual"
+            tids = body.get("threads")
+            if isinstance(tids, list):
+                tids = [t for t in tids if _valid_tid(t)] or None
+            else:
+                tids = None
+            out.append((reason, tids))
+        self._sweep_tmp(directory)
+        return out
+
+    @staticmethod
+    def _sweep_tmp(directory):
+        try:
+            for n in os.listdir(directory):
+                if n.startswith(".tmp-"):
+                    p = os.path.join(directory, n)
+                    if time.time() - os.stat(p).st_mtime > KICK_TMP_GRACE:
+                        os.unlink(p)
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -647,6 +854,19 @@ def _pid_alive(pid):
     except OSError as e:
         return e.errno == errno.EPERM
     return True
+
+
+def _clock_skew():
+    """Test seam: RW_THREADS_MIRROR_CLOCK_SKEW_FILE names a file holding
+    seconds added to the wall clock the wake detector reads."""
+    path = os.environ.get("RW_THREADS_MIRROR_CLOCK_SKEW_FILE")
+    if not path:
+        return 0.0
+    try:
+        with open(path) as f:
+            return float(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return 0.0
 
 
 def _read_int(path):
@@ -680,6 +900,9 @@ def _acquire(env, tmux_pid):
         return None
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
+        # The holder blocks in select(2): wake it so it sees its tmux server
+        # is gone and exits.
+        rt.notify_waiters(None, waiters_dir(env))
         time.sleep(0.2)
         fd = _try_lock(lock)
         if fd is not None:
@@ -749,97 +972,115 @@ def run_once(loop):
     summary.update(res)
     summary["archive"] = loop.archive_chunk()
     summary["prune"] = loop.maybe_prune(threads, force=True)
-    loop.write_status(None)
+    loop.write_status()
     sys.stdout.write(rt.jdump(summary) + "\n")
     return 0
 
 
 def run_daemon(loop, tmux_pid):
+    """Block in select(2) on the kick FIFO and the power listener; wake for a
+    request, a listener line or the next real deadline; run one pass over the
+    union of what asked. The tmux server's pid is checked on every wake-up,
+    and the safety pass bounds the time between wake-ups."""
     env, cfg = loop.env, loop.cfg
-    binary = watchman_binary()
-    watch = Watchers(binary, cfg) if binary else None
-    loop.reconcile()
-    next_conv = next_src = time.monotonic()
-    threads = None
+    waiter = rt.Waiter(None, waiters_dir(env))
+    power = PowerListener(env, cfg)
+    loop.power = power
+    first = True
+    ready = set()
+    next_safety = time.monotonic()
+    retry_at, retry_n = None, 0
+    last_wall, last_mono = rt.now_ts() + _clock_skew(), time.monotonic()
+    last_wake_pass = None
     try:
+        loop.reconcile()
+        power.start(time.monotonic())
+        power_sig = power.signature()
         while True:
             if tmux_pid is not None and not _pid_alive(tmux_pid):
                 return 0
             now = time.monotonic()
-            due_early = {rid for rid, at in loop.early.items() if at <= now}
-            do_conv, do_src = now >= next_conv, now >= next_src
-            if do_conv or do_src or due_early:
-                loop.unreachable = False
-                threads, source = load_threads(env, cfg)
-                summary = {"threads_from": source}
-                if threads is None:
-                    summary["skipped"] = "no thread data"
-                else:
-                    if do_conv:
-                        summary["conversations"] = loop.conv_pass(threads)
-                    if do_src:
-                        summary["sources"] = loop.src_pass(threads)
-                    elif due_early:
-                        summary["early"] = loop.src_pass(threads, only=due_early)
-                    if watch is not None:
-                        watch.sync({p for p in loop.root_abs.values() if os.path.isdir(p)})
-                for rid in due_early:
-                    loop.early.pop(rid, None)
-                loop.passes += 1
-                loop.last = summary
+            wall = rt.now_ts() + _clock_skew()
+            plan = Plan()
+            events = []
+            if power.fd is not None and power.fd in ready:
+                events += [(e, "power") for e in power.read(now)]
+            # macOS monotonic time stops while the machine sleeps, wall time
+            # does not: a jump ahead means we slept (the wake line may be late
+            # or the listener absent).
+            if (wall - last_wall) - (now - last_mono) > cfg.clock_jump:
+                events.append(("wake", "clock"))
+            last_wall, last_mono = wall, now
+            immediate = False
+            for ev, src in events:
+                if ev == "sleep":
+                    loop.log("power: sleep")
+                    plan.add("sleep")
+                    immediate = True
+                elif ev == "wake":
+                    if last_wake_pass is not None and now - last_wake_pass < cfg.wake_dedup:
+                        loop.log("power: wake (%s, already handled)" % src)
+                        continue
+                    loop.log("power: wake (%s)" % src)
+                    plan.add("wake")
+            if first:
+                plan.add("start")
+            elif now >= next_safety:
+                plan.add("safety")
+            if first or waiter.rfd in ready:
+                waiter.drain()
+                for reason, tids in loop.take_kicks(wait=not (first or immediate)):
+                    plan.add(reason, tids)
+            if retry_at is not None and (now >= retry_at or "feed" in plan.reasons):
+                plan.add("retry")
+            first = False
+            if "wake" in plan.reasons:
+                last_wake_pass = now
+            if not plan.empty():
+                _summary, threads = loop.run_plan(plan)
                 done = time.monotonic()
-                if do_conv:
-                    next_conv = done + cfg.conv
-                if do_src:
-                    next_src = done + cfg.source
-                    for rid in list(loop.early):
-                        loop.early.pop(rid, None)
+                loop.log("pass %s: %.2f s%s" % (",".join(sorted(plan.reasons)), loop.last_pass["seconds"],
+                                                " (authority unreachable)" if loop.unreachable else ""))
+                if plan.full():
+                    next_safety = done + cfg.safety
+                if loop.unreachable:
+                    retry_n += 1
+                    retry_at = done + min(RETRY_CAP_SECONDS, cfg.retry * (2 ** (retry_n - 1)))
+                else:
+                    retry_at, retry_n = None, 0
                 loop.maybe_prune(threads)
-                loop.write_status(watch)
+                loop.write_status()
+            elif events:
+                loop.write_status()
             now = time.monotonic()
             if not loop.archive_done and now >= loop.archive_next:
-                slack = min(next_conv, next_src) - now
-                loop.archive_chunk(max(0.2, min(cfg.archive_budget, slack)))
-                loop.write_status(watch)
+                loop.archive_chunk()
+                loop.write_status()
             if now - loop.last_reconcile >= cfg.reconcile_every:
                 loop.reconcile()
             now = time.monotonic()
-            deadlines = [next_conv, next_src, now + 1.0]
-            deadlines += list(loop.early.values())
+            power.start(now)
+            if power.signature() != power_sig:
+                power_sig = power.signature()
+                loop.write_status()
+            deadlines = [next_safety, loop.last_reconcile + cfg.reconcile_every]
             if not loop.archive_done:
                 deadlines.append(loop.archive_next)
+            if retry_at is not None:
+                deadlines.append(retry_at)
+            if power.argv is not None and power.proc is None:
+                deadlines.append(power.retry_at)
             timeout = max(0.0, min(deadlines) - now)
-            fds = watch.fds() if watch is not None else []
-            if fds:
-                try:
-                    ready, _w, _x = select.select(fds, [], [], timeout)
-                except (OSError, ValueError):
-                    ready = []
-                    time.sleep(min(timeout, 0.2))
-                if ready:
-                    settled = watch.read(set(ready))
-                    for root in settled:
-                        for rid, path in loop.root_abs.items():
-                            if path == root:
-                                at = max(time.monotonic(), loop.last_src.get(rid, 0.0) + cfg.watch_gap)
-                                loop.early[rid] = min(at, loop.early.get(rid, at))
-            else:
-                time.sleep(min(timeout, 1.0))
+            fds = [waiter.rfd] + ([power.fd] if power.fd is not None else [])
+            try:
+                r, _w, _x = select.select(fds, [], [], timeout)
+            except (OSError, ValueError):
+                r = []
+                time.sleep(min(timeout, 0.2))
+            ready = set(r)
     finally:
-        if watch is not None:
-            watch.close()
-
-
-def kick(env, thread_ids, reason):
-    """STUB from the scaffold (I34): ask this host's mirror loop for a pass
-    over `thread_ids` (None or [] for every thread). Must never block, never
-    spawn a process and never raise. The event-driven unit implements it."""
-    return None
-
-
-def cmd_mirror_kick(env, args):
-    """STUB: `rw threads mirror-kick [--thread <id>]... [--reason <r>]`."""
-    return 0
+        power.stop()
+        waiter.close()
 
 
 # ---------------------------------------------------------------------------

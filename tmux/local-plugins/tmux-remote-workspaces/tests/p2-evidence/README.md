@@ -7,12 +7,25 @@ repositories, never `decompilation`, `idol-app` or any root you care about.
 
 Evidence files in this directory:
 
-- `sandbox-lag-<date>.md` / `.jsonl`: the sandbox lag run with production
-  intervals (what the real numbers are compared with).
+- `sandbox-lag-<date>.md` / `.jsonl`: the sandbox lag runs (what the real
+  numbers are compared with). `sandbox-lag-2026-11-28-events.*` is the one for
+  the event-driven loop (turn-end, sleep/wake, handoff and a 2-minute safety
+  pass); the 2026-11-25 and 2026-11-26 files measured the retired 8 s / 25 s
+  loop and Watchman and are kept as history.
 - `../p2-drill.sh`: the recorder. It reads only `rw threads whoami|list --json`
   and the names and `generation_id` of local mirror files. It never opens a
   transcript, a source file or an `.env`.
 - `../p2-sandbox-lag.sh`: how the sandbox evidence was produced (not for real hosts).
+
+How the loop works, so the drills measure the right thing: a thread mirrors
+when a turn ends or starts (a committed status event kicks the loop), on laptop
+sleep (best effort), on handoff/take, and on a slow safety pass about every 2
+minutes (`thread_mirroring.safety_pass_seconds`, 120). The laptop pulls when
+the client accepts a new control revision. `rw threads mirror-kick --reason
+<r>` is the manual kick. Everything the loop did is in
+`$STATE/mirror-loop/status.json` (`triggers`, `last_trigger`, `power`,
+`last_pass`) and `$STATE/mirror-loop/log` (`pass <reasons>: <s> s`,
+`power: sleep`, `power: wake (power|clock)`).
 
 Hand back `~/p2-drill.jsonl` (laptop) and, for drills that use the mini, the
 same file from the mini plus the notes each drill asks for.
@@ -75,67 +88,104 @@ passes only when every criterion in its section and these standing ones hold:
   what the agents themselves write. Check afterwards that mtimes under
   `~/.claude/projects` and `~/.pi/agent/sessions` changed only for the drill
   threads, and that `rw status` is unchanged (legacy ownership untouched).
-- **Lag bounds.** Conversation promotion at most 10 s, source at most 30 s
-  (the loop's passes run every 8 s and 25 s to leave room for capture and
-  push),
-  measured by `p2-drill.sh` with about 0.5 s plus one list call of resolution.
-  Report the exact numbers; a value up to 1 s above a bound counts as the
-  bound only when that resolution explains it.
+- **Lag bounds.** Under normal connectivity a conversation generation is
+  promoted within 10 s and a source generation within 30 s of the committed
+  status event that triggered it (a turn end or a turn start), measured by
+  `p2-drill.sh` from that event's `committed_at` (the journal, read through
+  `rw threads watch`) to the first poll showing the new generation, with about
+  0.5 s plus one list call of resolution and the two hosts' clock skew. A
+  change made outside any turn is promoted within `safety_pass_seconds` (120 s)
+  plus one pass, about 2.5 minutes. Report the exact numbers; a value up to 1 s
+  above a bound counts as the bound only when that resolution explains it.
 
 ## a. Normal-connectivity lag (P2-P06)
 
 ```sh
 $P2 snapshot a-start
+$P2 lag conversation "$T" 20 --label a-conversation     # send ONE prompt when asked; any answer
 $P2 lag source "$T" 20 --allow-write-marker --label a-source
-$P2 lag conversation "$T" 20 --label a-conversation   # prompt, wait for the answer, press enter
+$P2 lag source-idle "$T" 5 --allow-write-marker --label a-idle
 $P2 snapshot a-end
 $P2 summary
-jq .watch "$STATE/mirror-loop/status.json"                   # records watchman or periodic
+jq '{triggers, last_trigger, power, last_pass}' "$STATE/mirror-loop/status.json"
+grep ' pass ' "$STATE/mirror-loop/log" | tail -n 80       # every pass and how long it took
 ```
 
-Press enter as soon as the answer is complete (that is the change). Record
-whether the loop reports `watchman` or `periodic` (R14: the Watchman JSON path
-is only fake-tested; `watch.failures` above 0 means it fell back).
+Conversation: the script waits for the turn's Done/Awaiting event and measures
+from its `committed_at`. Send one short prompt each time it asks; do not press
+anything. Source: the script writes the marker 8 s after the turn's Working
+event, so it must land inside the turn: for each of the 20 prompts ask the agent
+to keep busy for 20 to 25 s ("run `sleep 25` in the shell, then say done"). The
+lag is again from that turn's Done. If another trigger (a sleep, the safety
+pass) promoted the marker before the turn ended, the sample is recorded as
+`before_event` and not counted: repeat until there are 20 counted samples.
+Source-idle writes the marker with no turn running and measures from the write:
+that is the safety-pass bound.
 
-Pass: 20 and 20 measurements, no timeouts, conversation max at most 10 s,
-source max at most 30 s, no errors in `summary`. Delete `.p2-drill-marker`
-from the drill repo at the end of all drills (it is an ordinary untracked file).
+Pass: 20 counted measurements each for conversation and source, no timeouts,
+conversation max at most 10 s, source max at most 30 s, source-idle max at most
+150 s (120 s safety interval plus one pass), no errors in `summary`. Also record
+from `status.json`: `triggers.status` (at least two per turn), `triggers.safety`
+(about one per 2 minutes of the drill), the longest `pass status` and
+`pass safety` in the log. Delete `.p2-drill-marker` from the drill repo at the
+end of all drills (it is an ordinary untracked file).
 
 ## b. Laptop sleep and wake
 
 ```sh
 $P2 snapshot b-before
+echo "$(date -u +%FT%TZ) pre-sleep" >> ~/Developer/p2-drill-repo/.p2-drill-marker   # a change outside any turn
 pmset sleepnow          # or close the lid; stay asleep at least 5 minutes
 ```
 
 While asleep, from the mini: `$P2 snapshot b-asleep` (the mini's
 `~/p2-drill.jsonl`) and `rw threads list --json | jq .laptop_heartbeat` (the
 age grows). After waking, at +10 s, +60 s and +180 s: `$P2 snapshot b-wake-N`,
-then `$P2 lag conversation "$T" 1 --label b-after-wake`.
+then `$P2 lag conversation "$T" 1 --label b-after-wake`. Then read the loop's
+account of it:
+
+```sh
+grep -E 'power:| pass (sleep|wake)' "$STATE/mirror-loop/log" | tail -n 8
+jq '{triggers, power}' "$STATE/mirror-loop/status.json"
+```
+
+The sleep trigger is best effort (a listener that delays nothing and a pass that
+may be cut off by the sleep itself), so record what happened rather than only
+pass or fail: the log should show `power: sleep` before the machine slept
+(note its time against the marker's), and after waking `power: wake (power)` (or
+`(clock)` when the listener missed it) and a `pass wake` line. Record whether
+the pre-sleep marker's source generation reached the mini before sleep (compare
+the mini's `snapshot` generation id with the one in `b-before`); if it did not,
+it must arrive in the wake pass, and that is still a pass.
 
 Pass: `client_alive` and `mirror_loop_alive` true (or restarted by the next
-plugin load) and one of each; the feed `revision` catches up with the
-authority's within 2 minutes; after waking, a new change is promoted within the
-normal bounds; staging entries return to 0; no `list_error` older than 2
-minutes; the previous current generations stayed current throughout; no
-rejected generation appeared.
+plugin load) and one of each; a `pass wake` line within 30 s of the wake; the
+feed `revision` catches up with the authority's within 2 minutes; after waking,
+a new turn is promoted within the normal bounds; staging entries return to 0;
+no `list_error` older than 2 minutes; the previous current generations stayed
+current throughout; no rejected generation; the `power-events.js` listener is
+running exactly once (`jq .power.state` is `running`, one `osascript` process
+with that script) and has no orphan after a plugin reload.
 
 ## c. Abrupt SSH loss and recovery
 
 ```sh
 $P2 snapshot c-before
 # Wi-Fi off. Send one prompt in the drill thread and let the answer finish
-# (the transcript grows while ssh is down). Wait 2 minutes.
+# (the transcript grows while ssh is down; the turn's events spool). Wait 2 minutes.
 $P2 snapshot c-down
 # Wi-Fi on.
 $P2 snapshot c-up-10s ; sleep 50 ; $P2 snapshot c-up-60s
 $P2 lag conversation "$T" 1 --label c-after
+grep -E ' pass ' "$STATE/mirror-loop/log" | tail -n 12     # unreachable passes and the retry
 ```
 
 Pass: client and loop stay alive with no restart; `list_error` appears only
-while down; the conversation generation produced during the outage reaches the
-authority within the client's reconnect backoff (at most 60 s) plus 10 s of
-ssh being back; the previous current generation stayed current while down; a
+while down; the loop logs `(authority unreachable)` passes and then retries (15,
+30, then every 60 s, as `pass retry`), and the client's reconnect kicks it at
+once; the conversation generation produced during the outage reaches the
+authority within the client's reconnect backoff (at most 60 s) plus 10 s of ssh
+being back; the previous current generation stayed current while down; a
 spooled status event arrives exactly once (journal line count of the thread
 grows by one); staging entries return to 0 within 5 minutes; no rejected
 generation.
@@ -148,15 +198,20 @@ Restart (the mini's loop only):
 $P2 snapshot d1-before
 ssh mini 'kill "$(cat ~/.local/state/thread-mirror-v2/mirror-loop/pid)"'
 $P2 lag conversation "$T" 1 --label d1-loop-down       # still promoted: receive-generation needs no loop
-# Meanwhile drive the mini thread one turn. Its new generations wait for the loop.
+# Meanwhile drive the mini thread one turn. Its kick waits as a file in mirror-loop/kicks/.
+ssh mini 'ls ~/.local/state/thread-mirror-v2/mirror-loop/kicks | wc -l'      # expect 2 or more
 ssh mini '~/.config/tmux/local-plugins/tmux-remote-workspaces/scripts/threads-launch.sh'
 $P2 snapshot d1-restarted ; sleep 40 ; $P2 snapshot d1-caught-up
+ssh mini 'ls ~/.local/state/thread-mirror-v2/mirror-loop/kicks | wc -l'      # expect 0
 ```
 
-Pass: while the loop is down, laptop-controlled generations still promote, and
-the mini thread's new generation appears within 10 s (conversation) and 30 s
-(source) after the loop is back; exactly one mirror loop on the mini;
-orphan staging is cleaned by reconcile; no stale-epoch promotion.
+Pass: while the loop is down, laptop-controlled generations still promote
+(measured from the turn's Done, within the normal bounds), and the mini thread's
+turn is mirrored by the loop's first pass (it consumes the leftover kicks and
+runs a full pass at start): its generations appear within 10 s (conversation) and
+30 s (source) after the loop is back; the `kicks/` directory is empty afterwards;
+exactly one mirror loop on the mini; orphan staging is cleaned by reconcile; no
+stale-epoch promotion.
 
 Reboot:
 

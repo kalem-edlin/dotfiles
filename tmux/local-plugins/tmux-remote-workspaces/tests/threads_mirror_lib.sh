@@ -38,12 +38,6 @@ exec "$SANDBOX/bin/ssh" "\$@"
 EOF
 chmod +x "$SANDBOX/bin/ssh-hook"
 export RW_SSH_BIN="$SANDBOX/bin/ssh-hook"
-cat >"$SANDBOX/bin/watchman-broken" <<'EOF'
-#!/usr/bin/env bash
-echo "this is not json"
-exit 3
-EOF
-chmod +x "$SANDBOX/bin/watchman-broken"
 
 # --- helpers ----------------------------------------------------------------------
 LSTATE_LOOP="$L_STATE/mirror-loop"
@@ -82,8 +76,9 @@ stop_loop() { # <loop dir>
   [ -z "$p" ] || kill "$p" 2>/dev/null
   wait_for 6 bash -c '! kill -0 "$1" 2>/dev/null' _ "${p:-999999}"
 }
-FAST=(RW_THREADS_MIRROR_CONV_SECONDS=1 RW_THREADS_MIRROR_SOURCE_SECONDS=2 RW_THREADS_MIRROR_SETTLE_MS=200)
-NOWM=(RW_THREADS_WATCHMAN_BIN=none)
+# A short safety pass stands in for the old periodic cadence in the tests that
+# are about failure handling, not about the triggers: a full pass every 2 s.
+FAST=(RW_THREADS_MIRROR_SAFETY_SECONDS=2 RW_THREADS_MIRROR_COALESCE_SECONDS=0.2)
 SERVER_PID=""
 WPIDS=()
 cleanup() {

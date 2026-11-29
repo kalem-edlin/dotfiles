@@ -4,7 +4,7 @@
 # Thread mirroring P2, W9: one fake-two-host end-to-end case.
 #
 # The laptop client and both mirror loops run for real (fake tmux-server pids,
-# conversation pass 1 s, source pass 2 s, no Watchman). A laptop-controlled
+# a 2 s safety pass standing in for the old cadence, no power listener). A laptop-controlled
 # Claude thread is bound through the publisher spool (raw record +
 # process-spool) and an authority-controlled pi thread through the authority's
 # ingest. A public one-shot `rw threads watch --until awaiting,done` is parked
@@ -13,7 +13,7 @@
 # retention; then a real awaiting Stop releases it byte for byte. Finally the
 # laptop goes offline and the authority-controlled thread stays listable,
 # showable and watchable from the authority.
-# Stub tmux and fake ssh only; no real watchman, tmux, ssh or provider store.
+# Stub tmux and fake ssh only; no power listener, tmux, ssh or provider store.
 
 set -uo pipefail
 # shellcheck source=lib.sh
@@ -132,7 +132,7 @@ watch_blocked() { # the one-shot watch is still waiting, silent, with one FIFO
 check "watch: no mirror state exists yet" test ! -e "$A_STATE/mirrors"
 
 # --- start the client and both loops (each with a fake tmux server pid) --------------
-FASTENV=(RW_THREADS_MIRROR_CONV_SECONDS=1 RW_THREADS_MIRROR_SOURCE_SECONDS=2 RW_THREADS_MIRROR_SETTLE_MS=200 RW_THREADS_WATCHMAN_BIN=none)
+FASTENV=(RW_THREADS_MIRROR_SAFETY_SECONDS=2 RW_THREADS_MIRROR_COALESCE_SECONDS=0.2)
 (
   # shellcheck disable=SC2163
   for kv in "${FASTENV[@]}"; do export "$kv"; done

@@ -86,6 +86,9 @@ rw_test_sandbox() {
   export FAKE_SSH_LOG="$SANDBOX/ssh.log"
   export FAKE_SSH_DOWN="$SANDBOX/ssh.down"
   unset TMUX TMUX_PANE
+  # A test never starts the real sleep/wake listener (osascript): thread-mirror
+  # loops in the sandbox get no power events unless a test sets its own command.
+  export RW_THREADS_POWER_EVENTS_CMD=none
 
   cat >"$SANDBOX/bin/tmux" <<'EOF'
 #!/usr/bin/env bash

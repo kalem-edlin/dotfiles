@@ -463,6 +463,11 @@ class Feed:
         self.snapshot = None  # the last control_snapshot's list object
         self.received_at = None
         self.heartbeat = None  # the last heartbeat this client sent, as the authority records it
+        self.revision = None   # the last revision accepted
+        self.fresh_connection = True  # the next snapshot is the first of a connection
+
+    def new_connection(self):
+        self.fresh_connection = True
 
     def accept(self, rec):
         lst = rec.get("list")
@@ -474,6 +479,15 @@ class Feed:
         self.write(self.received_at)
         rt.write_atomic(os.path.join(self.env.client_dir(), "revision"),
                         ("%d\n" % rec["revision"]).encode("ascii"))
+        # A new revision (or the first snapshot of a connection, which may
+        # carry an unchanged one) is the event that pulls: the mirror loop
+        # runs a pull pass. No process, no wait; never raises.
+        changed = self.fresh_connection or rec["revision"] != self.revision
+        self.revision = rec["revision"]
+        self.fresh_connection = False
+        if changed:
+            with contextlib.suppress(Exception):
+                rt.mirror_loop.kick(self.env, None, "feed")
         return True
 
     def confirm(self, client_pid=None, tmux_pid=None):
@@ -532,6 +546,7 @@ def run_stream(env, feed, tmux_pid):
     fd = proc.stdout.fileno()
     buf = b""
     connected = False
+    feed.new_connection()
     next_hb = time.monotonic()
     try:
         while True:

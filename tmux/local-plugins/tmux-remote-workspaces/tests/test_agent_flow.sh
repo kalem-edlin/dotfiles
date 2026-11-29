@@ -187,4 +187,63 @@ check "C: the remote agent was stopped first" order "kill -TERM 999990" "rsync -
 check "C: root is local again" test ! -e "$(rw_owned_record_file "$id2")"
 unset FAKE_PS_EXTRA
 
+# --- thread mirroring: the handoff kick (shadow only, detached, never waited for) -----------
+# A fake rwthreads (RW_THREADS_BIN) records its calls. The kick comes right after the
+# local agents stopped (it is started detached, so how far the sync got is not asserted), and only when the mode is shadow (the
+# `rw threads mode` override wins over config.json); `off` runs nothing extra.
+cat >"$SANDBOX/fake-threads" <<EOF2
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$SANDBOX/threads-calls.log"
+printf 'threads %s\n' "\$*" >>"$FAKE_EVENTS"
+sleep 1 # a slow kick must not hold the handoff up
+EOF2
+chmod +x "$SANDBOX/fake-threads"
+export RW_THREADS_BIN="$SANDBOX/fake-threads"
+cp "$SANDBOX/config.json" "$SANDBOX/config.off.json"
+kick_case() { # <label> <mode in config.json or -> <override word or -> <expected number of kicks>
+  local label="$1" cfgmode="$2" override="$3" want="$4" k
+  k=$((${k_n:-0} + 1))
+  k_n=$k
+  root="$HOME/Developer/kickproj$k"
+  make_plain "$root"
+  mkdir -p "$root/app"
+  export FAKE_AGENT_PANE=%1 FAKE_AGENT_PROJECT="$root/app" FAKE_TMUX_REMOTE_CMD=claude FAKE_LOCAL_RESUME_OK=1
+  panes idle >"$FAKE_TMUX_PANES"
+  cp "$SANDBOX/config.off.json" "$SANDBOX/config.json"
+  [ "$cfgmode" = - ] || jq --arg m "$cfgmode" '. + {thread_mirroring: {mode: $m, authority: "fakeworker"}}' "$SANDBOX/config.off.json" >"$SANDBOX/config.json"
+  rm -rf "$XDG_STATE_HOME/thread-mirror-v2"
+  rm -rf "$(rw_endpoints_dir)" # the fake adapter's session is "already running remotely" after an earlier case
+  if [ "$override" != - ]; then
+    mkdir -p "$XDG_STATE_HOME/thread-mirror-v2"
+    printf '%s\n' "$override" >"$XDG_STATE_HOME/thread-mirror-v2/mode"
+  fi
+  : >"$FAKE_EVENTS"
+  : >"$SANDBOX/threads-calls.log"
+  local t0 t1
+  t0="$(date +%s)"
+  rw handoff --worker fakeworker --root "$root" >/dev/null 2>"$SANDBOX/err"
+  rc=$?
+  eq "kick ($label): the handoff itself still succeeds" "$rc" "0"
+  [ "$rc" = 0 ] || sed 's/^/     /' "$SANDBOX/err"
+  t1="$(date +%s)"
+  check "kick ($label): a 1 s kick did not hold the handoff up for long" bash -c "[ $((t1 - t0)) -lt 30 ]"
+  if [ "$want" = 1 ]; then
+    check "kick ($label): mirror-kick --reason handoff was started" wait_for 5 grep -qx 'mirror-kick --reason handoff' "$SANDBOX/threads-calls.log"
+    eq "kick ($label): exactly once" "$(grep -c . "$SANDBOX/threads-calls.log")" "1"
+    check "kick ($label): after the local agent stopped, before the transfer" order "^tmux display-message -pt %1 -F #{pane_pid}" "^threads mirror-kick"
+  else
+    sleep 1.5
+    eq "kick ($label): nothing was started" "$(grep -c . "$SANDBOX/threads-calls.log")" "0"
+  fi
+  eq "kick ($label): the root is worker-owned" "$(jq -r .owner "$(rw_owned_record_file "$(rw_root_id "Developer/kickproj$k")")")" "worker"
+  check "kick ($label): no thread-mirror state was created by the handoff itself" bash -c "[ \"$override\" != - ] || [ ! -e '$XDG_STATE_HOME/thread-mirror-v2' ]"
+}
+kick_case "mode off" - - 0
+kick_case "no thread_mirroring block, override file says shadow" - shadow 1
+kick_case "config shadow" shadow - 1
+kick_case "config shadow, override off" shadow off 0
+kick_case "config control" control - 0
+cp "$SANDBOX/config.off.json" "$SANDBOX/config.json"
+unset RW_THREADS_BIN
+
 finish
