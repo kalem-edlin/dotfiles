@@ -237,6 +237,33 @@ test("shadow writes one raw record per event, in order, and tmux is unchanged", 
   }
 });
 
+test("a valid rw threads mode override wins over config.json (I32)", async () => {
+  const override = (word) => {
+    fs.mkdirSync(state, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(state, "mode"), `${word}\n`);
+  };
+  // override shadow, config off: records are written
+  reset();
+  configure(JSON.stringify({ thread_mirroring: { mode: "off" } }));
+  override("shadow");
+  await lifecycle(harness());
+  assert.equal(records().length, 5);
+  // override off, config shadow: nothing
+  reset();
+  shadow();
+  override("off");
+  await lifecycle(harness());
+  assert.equal(records().length, 0);
+  assert.equal(spawns.length, 0);
+  // an invalid override falls back to config.json, as rwthreads.py does
+  reset();
+  shadow();
+  override("bogus");
+  await lifecycle(harness());
+  assert.equal(records().length, 5);
+  reset();
+});
+
 test("awaiting and done carry only the text parts of the last assistant message", async () => {
   reset();
   shadow();

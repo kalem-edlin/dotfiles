@@ -290,11 +290,14 @@ function mirrorState(): string {
   );
 }
 
-// The `rw threads mode` override (I32) wins over config.json.
+// A valid `rw threads mode` override (I32) wins over config.json.
 function mirrorShadow(plugin: string): boolean {
   try {
     const override = path.join(mirrorState(), "mode");
-    if (fs.existsSync(override)) return fs.readFileSync(override, "utf8").trim() === "shadow";
+    if (fs.existsSync(override)) {
+      const word = fs.readFileSync(override, "utf8").trim();
+      if (word === "shadow" || word === "off" || word === "control") return word === "shadow";
+    }
     const file = process.env.TMUX_REMOTE_WORKSPACES_CONFIG || path.join(plugin, "config.json");
     return JSON.parse(fs.readFileSync(file, "utf8"))?.thread_mirroring?.mode === "shadow";
   } catch {

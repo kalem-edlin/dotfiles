@@ -301,6 +301,22 @@ printf '%s' "$(cat "$FIXTURES/user-prompt.json")" |
   cat >"$scratch/piped"
 if [ $((SECONDS - start)) -lt 3 ]; then ok; else not_ok "hook waited for the runtime"; fi
 
+# --- the rw threads mode override (I32) ---------------------------------------
+# A valid override wins over config.json; an invalid one falls back to it.
+for case in "shadow:off:1" "off:shadow:0" "control:shadow:0" "bogus:shadow:1" "bogus:off:0"; do
+  word="${case%%:*}"
+  rest="${case#*:}"
+  conf="${rest%%:*}"
+  want="${rest#*:}"
+  reset
+  mkdir -p "$STATE"
+  printf '%s\n' "$word" >"$STATE/mode"
+  run_hook "$BASH" UserPromptSubmit "$FIXTURES/user-prompt.json" "$scratch/$conf.json"
+  quiet "override $word, config $conf"
+  check "override $word, config $conf: raw records" "$want" "$(raw_count)"
+done
+reset
+
 # --- ordering ------------------------------------------------------------------
 
 # Back to back events: the files' mtime order equals the event order, whatever
