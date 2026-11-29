@@ -47,12 +47,19 @@ now="$(date +%s)"
 # thread_mirroring.mode "shadow"; any other state of the config is a no-op that
 # forks nothing. Everything below the tap is unchanged by it.
 rw_threads_tap() {
-  local plugin cfg='' re spool name tmp at runtime
+  local plugin cfg='' re state spool name tmp at runtime mode=''
   plugin="${RW_THREADS_PLUGIN_DIR:-${BASH_SOURCE[0]%/*}/../../tmux-remote-workspaces}"
-  # Builtins only (bash 3.2 safe): read the file, match the mode in the object.
-  IFS= read -rd '' cfg <"${TMUX_REMOTE_WORKSPACES_CONFIG:-$plugin/config.json}" || :
-  re='"thread_mirroring"[[:space:]]*:[[:space:]]*\{[^{}]*"mode"[[:space:]]*:[[:space:]]*"shadow"'
-  [[ $cfg =~ $re ]] || return 0
+  state="${THREAD_MIRROR_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/thread-mirror-v2}"
+  # Builtins only (bash 3.2 safe). The `rw threads mode` override (I32)
+  # wins; else match the mode inside config.json's thread_mirroring object.
+  if [ -f "$state/mode" ]; then
+    IFS= read -r mode <"$state/mode" || :
+    [ "$mode" = shadow ] || return 0
+  else
+    IFS= read -rd '' cfg <"${TMUX_REMOTE_WORKSPACES_CONFIG:-$plugin/config.json}" || :
+    re='"thread_mirroring"[[:space:]]*:[[:space:]]*\{[^{}]*"mode"[[:space:]]*:[[:space:]]*"shadow"'
+    [[ $cfg =~ $re ]] || return 0
+  fi
   case "$event" in
     SessionStart | UserPromptSubmit | Notification | Stop) ;;
     # Every tool call fires these; only AskUserQuestion matters to I7.
@@ -66,7 +73,7 @@ rw_threads_tap() {
   [[ $input =~ $re ]] || return 0
 
   umask 077
-  spool="${THREAD_MIRROR_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/thread-mirror-v2}/spool"
+  spool="$state/spool"
   [ -d "$spool" ] || mkdir -p "$spool" || return 0
   at="${EPOCHREALTIME:-$now}"
   at="${at/,/.}"

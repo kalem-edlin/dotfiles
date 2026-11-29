@@ -15,7 +15,8 @@
     "first_generation_cap_bytes": 1073741824,
     "never_mirror": ["Developer/tools", "Developer/ghidra_proj"],
     "client_heartbeat_seconds": 60,
-    "absent_after_seconds": 120
+    "absent_after_seconds": 120,
+    "safety_pass_seconds": 120
   },
   "ssh": {
     "connect_timeout_seconds": 8,

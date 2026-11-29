@@ -85,9 +85,10 @@ commands:
       Diagnostics: local prerequisites, per-worker preflight, registry and
       live-pane consistency, clipboard/passthrough checks. Report only.
 
-  threads <whoami|watch|show|pin|unpin> [args...]
+  threads <mode|whoami|list|watch|show|subscribe|pin|unpin|...> [args...]
       Thread status journal and inspection (thread mirroring prototype).
-      Exits 7 unless thread_mirroring.mode is shadow in config.json.
+      `rw threads mode [off|shadow]` shows or sets this host's mode; every
+      other subcommand exits 7 unless the mode is shadow.
       `rw threads --help` lists the subcommands.
 
 exit codes: 0 ok, 1 failure, 2 git history diverged, 3 agent CLI too old,

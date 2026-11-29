@@ -283,8 +283,18 @@ function mirrorPlugin(): string {
   );
 }
 
+function mirrorState(): string {
+  return (
+    process.env.THREAD_MIRROR_STATE_DIR ||
+    path.join(process.env.XDG_STATE_HOME || path.join(process.env.HOME || "", ".local/state"), "thread-mirror-v2")
+  );
+}
+
+// The `rw threads mode` override (I32) wins over config.json.
 function mirrorShadow(plugin: string): boolean {
   try {
+    const override = path.join(mirrorState(), "mode");
+    if (fs.existsSync(override)) return fs.readFileSync(override, "utf8").trim() === "shadow";
     const file = process.env.TMUX_REMOTE_WORKSPACES_CONFIG || path.join(plugin, "config.json");
     return JSON.parse(fs.readFileSync(file, "utf8"))?.thread_mirroring?.mode === "shadow";
   } catch {
@@ -318,10 +328,7 @@ function mirrorStatus(ctx: ExtensionContext, status: MirrorStatus): void {
       status,
       message: status === "awaiting" || status === "done" ? lastAssistantText(ctx) : null,
     };
-    const state =
-      process.env.THREAD_MIRROR_STATE_DIR ||
-      path.join(process.env.XDG_STATE_HOME || path.join(process.env.HOME || "", ".local/state"), "thread-mirror-v2");
-    const spool = path.join(state, "spool");
+    const spool = path.join(mirrorState(), "spool");
     fs.mkdirSync(spool, { recursive: true, mode: 0o700 });
     const name = `${at}-${process.pid}-${Math.random().toString(36).slice(2, 8)}.raw`;
     const tmp = path.join(spool, `.${name}.tmp`);

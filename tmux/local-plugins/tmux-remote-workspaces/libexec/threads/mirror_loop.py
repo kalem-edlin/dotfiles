@@ -830,6 +830,18 @@ def run_daemon(loop, tmux_pid):
             watch.close()
 
 
+def kick(env, thread_ids, reason):
+    """STUB from the scaffold (I34): ask this host's mirror loop for a pass
+    over `thread_ids` (None or [] for every thread). Must never block, never
+    spawn a process and never raise. The event-driven unit implements it."""
+    return None
+
+
+def cmd_mirror_kick(env, args):
+    """STUB: `rw threads mirror-kick [--thread <id>]... [--reason <r>]`."""
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # retention (D1)
 # ---------------------------------------------------------------------------

@@ -103,7 +103,7 @@ eq "rw unknown command still exits 64" "$?" "64"
 "$RW" >/dev/null 2>&1
 eq "rw with no command still exits 64" "$?" "64"
 check "rw config.json default: mode off, authority mini" bash -c \
-  'jq -e ".thread_mirroring == {mode:\"off\",authority:\"mini\",recent_days:30,on_status:null,on_status_timeout_seconds:5,first_generation_cap_bytes:1073741824,never_mirror:[\"Developer/tools\",\"Developer/ghidra_proj\"],client_heartbeat_seconds:60,absent_after_seconds:120}" "$1" >/dev/null' _ "$RW_PLUGIN/config.json"
+  'jq -e ".thread_mirroring == {mode:\"off\",authority:\"mini\",recent_days:30,on_status:null,on_status_timeout_seconds:5,first_generation_cap_bytes:1073741824,never_mirror:[\"Developer/tools\",\"Developer/ghidra_proj\"],client_heartbeat_seconds:60,absent_after_seconds:120,safety_pass_seconds:120}" "$1" >/dev/null' _ "$RW_PLUGIN/config.json"
 
 # --- shadow: host identity (I3) -------------------------------------------------
 threads_shadow

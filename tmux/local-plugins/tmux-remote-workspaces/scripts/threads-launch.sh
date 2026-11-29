@@ -5,10 +5,11 @@
 # flock and a second instance exits at once, which is what makes a config
 # reload safe.
 #
-# Nothing starts unless thread_mirroring.mode is exactly "shadow" (docs:
-# remote-thread-mirroring-p2-plan.md, "Shadow isolation"). In `off` and
-# `control` this script runs jq and nothing else (no python, no ssh), and
-# removes a stale feed.json (remove_stale_feed).
+# Nothing starts unless the mode is exactly "shadow" (docs:
+# remote-thread-mirroring-p2-plan.md, "Shadow isolation"); the mode is the
+# `rw threads mode` override when present, else thread_mirroring.mode
+# (threads-mode.sh). In `off` and `control` this script runs jq and nothing
+# else (no python, no ssh), and removes a stale feed.json (remove_stale_feed).
 #
 # Config: $TMUX_REMOTE_WORKSPACES_CONFIG, else the plugin's config.json.
 
@@ -18,10 +19,8 @@ PLUGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RWTHREADS="$PLUGIN_DIR/libexec/threads/rwthreads.py"
 CONFIG_FILE="${TMUX_REMOTE_WORKSPACES_CONFIG:-$PLUGIN_DIR/config.json}"
 
-threads_mode() {
-  jq -r 'if (.thread_mirroring | type) == "object" then (.thread_mirroring.mode // "off") else "off" end' \
-    "$CONFIG_FILE" 2>/dev/null || printf 'off'
-}
+# shellcheck source=threads-mode.sh
+source "$PLUGIN_DIR/scripts/threads-mode.sh"
 
 # This host is the authority? Decided by rwthreads itself (I3), asked only
 # after the mode check passed.
@@ -63,7 +62,8 @@ start_mirror_loop() {
 # the picker showing stale remote-thread rows, so it is removed. Nothing is
 # created and no other v2 path is touched.
 remove_stale_feed() {
-  local feed="${THREAD_MIRROR_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/thread-mirror-v2}/feed.json"
+  local feed
+  feed="$(threads_state_dir)/feed.json"
   if [ -f "$feed" ] && [ ! -L "$feed" ]; then
     rm -f -- "$feed"
   fi

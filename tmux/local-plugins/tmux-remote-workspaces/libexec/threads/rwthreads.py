@@ -84,6 +84,8 @@ DEFAULT_FIRST_GENERATION_CAP_BYTES = 1073741824
 DEFAULT_NEVER_MIRROR = ("Developer/tools", "Developer/ghidra_proj")
 DEFAULT_CLIENT_HEARTBEAT_SECONDS = 60
 DEFAULT_ABSENT_AFTER_SECONDS = 120
+DEFAULT_SAFETY_PASS_SECONDS = 120
+MODES = ("off", "shadow", "control")
 
 PLUGIN_DIR = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -100,6 +102,7 @@ import mirror_store  # noqa: E402
 import mirror_transport  # noqa: E402
 import mirror_conv  # noqa: E402
 import mirror_loop  # noqa: E402
+import subscriptions  # noqa: E402
 
 
 class _Self:
@@ -137,6 +140,7 @@ def _bind_siblings():
     mirror_loop.mc = mirror_conv
     mirror_loop.msrc = mirror_source
     mirror_loop.mr = mirror_rules
+    subscriptions.rt = me
 
 
 def jdump(obj):
@@ -323,6 +327,17 @@ def err(msg):
 # ---------------------------------------------------------------------------
 
 
+def read_mode_override(path):
+    """I32: the mode word in the override file, or None (absent, unreadable
+    or not a mode). Never creates anything."""
+    try:
+        with open(path) as f:
+            word = f.read(64).strip()
+    except OSError:
+        return None
+    return word if word in MODES else None
+
+
 class Env:
     """Configuration and paths of this process (I1, I2, I3)."""
 
@@ -331,13 +346,22 @@ class Env:
         cfg_path = os.environ.get("TMUX_REMOTE_WORKSPACES_CONFIG") or os.path.join(
             PLUGIN_DIR, "config.json"
         )
+        self.config_path = cfg_path
         cfg = read_json(cfg_path)
         self.config = cfg if isinstance(cfg, dict) else {}
         tm = self.config.get("thread_mirroring")
         self.tm = tm if isinstance(tm, dict) else {}
+        self.state = os.environ.get("THREAD_MIRROR_STATE_DIR") or os.path.join(
+            os.environ.get("XDG_STATE_HOME") or os.path.join(self.home, ".local", "state"),
+            "thread-mirror-v2",
+        )
         mode = self.tm.get("mode")
         # A missing block, a missing key or an unknown value means off.
-        self.mode = mode if mode in ("off", "shadow", "control") else "off"
+        self.config_mode = mode if mode in MODES else "off"
+        # I32: the host-local override written by `rw threads mode` wins.
+        self.mode_override = read_mode_override(self.mode_override_path())
+        self.mode = self.mode_override or self.config_mode
+        self.mode_source = "override" if self.mode_override else "config"
         a = self.tm.get("authority")
         self.authority = a if isinstance(a, str) and a else "mini"
         rd = self.tm.get("recent_days")
@@ -347,8 +371,13 @@ class Env:
         self.hook_argv = None
         self.hook_invalid = False
         if on is not None:
-            if isinstance(on, list) and on and all(isinstance(x, str) for x in on):
+            if isinstance(on, list) and on and all(isinstance(x, str) and x for x in on):
                 self.hook_argv = list(on)
+                # I33: a relative argv[0] with a slash names a file beside
+                # config.json (the shipped hooks/on-status-webhook).
+                a0 = self.hook_argv[0]
+                if "/" in a0 and not os.path.isabs(a0):
+                    self.hook_argv[0] = os.path.join(os.path.dirname(os.path.abspath(cfg_path)), a0)
             else:
                 self.hook_invalid = True
         to = self.tm.get("on_status_timeout_seconds")
@@ -378,9 +407,10 @@ class Env:
             w["alias"] for w in (workers if isinstance(workers, list) else [])
             if isinstance(w, dict) and isinstance(w.get("alias"), str)
         ]
-        self.state = os.environ.get("THREAD_MIRROR_STATE_DIR") or os.path.join(
-            os.environ.get("XDG_STATE_HOME") or os.path.join(self.home, ".local", "state"),
-            "thread-mirror-v2",
+        sp = self.tm.get("safety_pass_seconds")
+        self.safety_pass_seconds = (
+            sp if isinstance(sp, (int, float)) and not isinstance(sp, bool) and sp > 0
+            else DEFAULT_SAFETY_PASS_SECONDS
         )
         self._host = None
 
@@ -431,6 +461,9 @@ class Env:
     # --- I2 paths ---------------------------------------------------------
     def p(self, *parts):
         return os.path.join(self.state, *parts)
+
+    def mode_override_path(self):
+        return self.p("mode")
 
     # --- P2 paths (section 10). Pure path arithmetic: nothing is created
     # here; the code that writes a path creates its directories. Ids are
@@ -944,11 +977,16 @@ def ingest_one(env, rec):
     """Ingest one record: lock, commit, release; then wake waiters and start
     the hook, never inside the lock (I8 step 6)."""
     st = Store(env)
+    subs = []
     with st.lock():
         res, event = ingest_locked(env, st, rec)
+        # I35: wake-up registrations are claimed with the commit, so a
+        # subscribe can never fall between a status check and this event.
+        if event is not None and env.hook_argv is not None:
+            subs = subscriptions.claim_locked(env, st, event)
     if event is not None:
         notify_waiters(st)
-        start_hook(env, st, event)
+        start_hook(env, st, event, subs)
     return res
 
 
@@ -1049,9 +1087,11 @@ class Waiter:
 # ---------------------------------------------------------------------------
 
 
-def start_hook(env, st, event):
+def start_hook(env, st, event, subs=None):
     """Write the payload and start a detached supervisor. Never waits, never
-    raises: a hook problem must not touch the journal or the agent."""
+    raises: a hook problem must not touch the journal or the agent. The
+    payload is the event; claimed wake-up registrations (I35) ride along as
+    `subscriptions`, present only when there are any."""
     try:
         if env.hook_invalid:
             append_line(st.hook_log, {"event_id": event["event_id"], "error": "on_status_invalid"})
@@ -1059,7 +1099,7 @@ def start_hook(env, st, event):
         if env.hook_argv is None:
             return
         payload = os.path.join(st.hooks, event["event_id"] + ".json")
-        write_json_atomic(payload, event)
+        write_json_atomic(payload, dict(event, subscriptions=subs) if subs else event)
         subprocess.Popen(
             [sys.executable, os.path.realpath(__file__), "run-hook", payload],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -1559,11 +1599,12 @@ def cache_path(env, rec):
     return env.p("bindings-cache", "%s--%s" % (rec["provider"], rec["session_id"]))
 
 
-def flush_spool(env, send):
+def flush_spool(env, send, committed=None):
     """I8: send `.evt` files in order through `send(records) -> results or
     None`. A batch ends after each bind so the events after it carry the
     epoch that bind returned. A failed send leaves the spool intact.
-    -> True when the spool is drained."""
+    `committed`, a set, collects the thread ids of committed records (the
+    mirror kick, I34). -> True when the spool is drained."""
     spool = env.p("spool")
     while True:
         names = spool_names(env, ".evt")
@@ -1598,6 +1639,8 @@ def flush_spool(env, send):
                 append_line(env.p("spool-rejected.jsonl"), {
                     "at": iso(now_ts()), "reason": res.get("reason"), "result": res, "event": rec})
             elif res.get("thread_id") and _is_int(res.get("control_epoch")):
+                if committed is not None and res.get("result") == "committed":
+                    committed.add(res["thread_id"])
                 ensure_dir(env.p("bindings-cache"))
                 prev = read_json(cache_path(env, rec))
                 prev = prev if isinstance(prev, dict) else {}
@@ -1653,13 +1696,18 @@ def cmd_process_spool(env):
             except OSError:
                 return 0  # the holder will see the sentinel
             ok = True
+            committed = set()
             while ok:
                 with contextlib.suppress(OSError):
                     os.unlink(again)
                 normalize_spool(env)
-                ok = flush_spool(env, send)
+                ok = flush_spool(env, send, committed)
                 if ok and not os.path.exists(again):
                     break
+            if committed:
+                # I34: a status change mirrors that thread now (no process).
+                with contextlib.suppress(Exception):
+                    mirror_loop.kick(env, sorted(committed), "status")
             if not ok:
                 with contextlib.suppress(OSError):
                     os.unlink(again)
@@ -2367,6 +2415,15 @@ commands:
       Latest user-visible assistant text, its source and freshness.
   pin <id> | unpin <id>
       Retention only; neither takes control nor starts an agent.
+  mode [off|shadow|control] [--json]
+      Show this host's mode and where it comes from, or set it with a
+      host-local override (works in every mode; config.json is untouched).
+  subscribe <id>|--all --until <status>[,<status>...] --url-file <file>|-
+            [--tag <opaque>] [--ttl <seconds>] [--after <seq>]
+      Register a one-shot wake-up for the on_status command; it is consumed
+      when it fires or when its TTL ends. Prints armed or matched JSON.
+  unsubscribe <subscription-id>
+      Withdraw a registration.
   mirror-rules <root> [--json]            (internal, local, read-only)
       The merged mirror-ignore rules for a root and the entries they match.
   eligibility <root> [--json]             (internal)
@@ -2389,6 +2446,8 @@ commands:
   mirror-loop [--tmux-server-pid <pid>] [--once]   (internal)
       The per-host mirror scheduler: conversation and source generations,
       pulls on non-authority hosts, archive seed, retention.
+  mirror-kick [--thread <id>]... [--reason <reason>]   (internal)
+      Ask this host's mirror loop for a pass now; never blocks.
   prune-mirrors [--now <epoch>] [--json]  (internal)
       Retention: remove non-current mirror generations and unreferenced
       objects of threads and roots outside retention.
@@ -2417,6 +2476,113 @@ def cmd_whoami(env, args):
     else:
         sys.stdout.write("host: %s\nauthority: %s\nmode: %s\nis_authority: %s\n" % (
             info["host"], info["authority"], info["mode"], "yes" if info["is_authority"] else "no"))
+    return 0
+
+
+MODE_USAGE = "mode [off|shadow|control] [--json]"
+
+
+def _v2_pid(path):
+    """The pid in a v2 pid file when that process is still an rwthreads
+    process (a recycled pid is never signalled), else None."""
+    try:
+        with open(path) as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    if pid <= 0 or pid == os.getpid():
+        return None
+    try:
+        out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return pid if b"rwthreads.py" in out else None
+
+
+def stop_v2_processes(env):
+    """I32: SIGTERM this host's client and mirror loop (their pid files).
+    -> the pids signalled."""
+    pids = []
+    for path in (os.path.join(env.client_dir(), "pid"), os.path.join(env.mirror_loop_dir(), "pid")):
+        pid = _v2_pid(path)
+        if pid is None:
+            continue
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGTERM)
+            pids.append(pid)
+    return pids
+
+
+def run_threads_launch():
+    """scripts/threads-launch.sh, which starts the client and mirror loop in
+    shadow and removes a stale feed.json otherwise. Best effort, bounded."""
+    script = os.environ.get("RW_THREADS_LAUNCH_SCRIPT") or os.path.join(PLUGIN_DIR, "scripts", "threads-launch.sh")
+    try:
+        subprocess.run(["bash", script], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return True
+
+
+def mode_info(env):
+    return {"mode": env.mode, "source": env.mode_source, "config_mode": env.config_mode,
+            "override_path": env.mode_override_path(), "config_path": env.config_path}
+
+
+def print_mode(info, as_json):
+    if as_json:
+        sys.stdout.write(jdump(info) + "\n")
+        return
+    src = info["source"]
+    if src == "override":
+        src = "override (%s)" % info["override_path"]
+    sys.stdout.write("mode: %s\nsource: %s\nconfig.json: %s\n" % (info["mode"], src, info["config_mode"]))
+
+
+def cmd_mode(env, args):
+    """I32. `rw threads mode` shows the mode; `rw threads mode <m>` sets this
+    host's override. Runs in every mode and never edits config.json. Setting
+    the mode the config already names removes the override, so the tracked
+    default leaves no file behind."""
+    as_json = False
+    target = None
+    for a in args:
+        if a == "--json":
+            as_json = True
+        elif a in MODES and target is None:
+            target = a
+        else:
+            return usage_error(MODE_USAGE)
+    if target is None:
+        print_mode(mode_info(env), as_json)
+        return 0
+    if target == "control":
+        err("control mode is not built yet (P3)")
+        return EX_MODE
+    if env.mode == "control":
+        err("leaving control needs the safe rollback first (P3, not built): "
+            "materialize the latest owner state, then edit %s by hand" % (
+                env.mode_override_path() if env.mode_source == "override" else env.config_path))
+        return EX_MODE
+    path = env.mode_override_path()
+    if target == env.config_mode:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+    else:
+        private_dir(env.state)
+        write_atomic(path, (target + "\n").encode("ascii"))
+    before = env.mode
+    env.mode, env.mode_override = target, (None if target == env.config_mode else target)
+    env.mode_source = "override" if env.mode_override else "config"
+    stopped = stop_v2_processes(env) if target == "off" else []
+    launched = run_threads_launch()
+    info = dict(mode_info(env), previous=before, stopped_pids=stopped, launch_ran=launched)
+    print_mode(info, as_json)
+    if not as_json and before != target:
+        sys.stdout.write("note: every host reads its own mode; set the same on the other host "
+                         "(the authority needs it for shadow to collect anything)\n")
     return 0
 
 
@@ -2491,6 +2657,8 @@ def cmd_reconcile_mirrors(env, args):
 def main(argv):
     os.umask(0o077)  # every state file 0600, every directory 0700
     env = Env()
+    if argv and argv[0] == "mode":
+        return cmd_mode(env, argv[1:])  # I32: the one command outside the gate
     code = gate(env)
     if code is not None:
         return code
@@ -2536,6 +2704,12 @@ def main(argv):
         return cmd_reconcile_mirrors(env, args)
     if cmd == "mirror-loop":
         return mirror_loop.cmd_mirror_loop(env, args)
+    if cmd == "mirror-kick":
+        return mirror_loop.cmd_mirror_kick(env, args)
+    if cmd == "subscribe":
+        return subscriptions.cmd_subscribe(env, args)
+    if cmd == "unsubscribe":
+        return subscriptions.cmd_unsubscribe(env, args)
     if cmd == "prune-mirrors":
         return mirror_loop.cmd_prune_mirrors(env, args)
     if cmd == "mirror-rules":
