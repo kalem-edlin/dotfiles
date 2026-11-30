@@ -164,10 +164,27 @@ def flush_title(data):
     (offset, mascot), = found.items()
     entry, start, end = module_containing(data, offset)
     module = bytes(data[start:end])
-    # Since 2.1.329 the row names a copy of the mascot (let xe=Be).
     names = {mascot.group(1)}
-    tail = bytes(data[offset : offset + 400])
-    names |= {m.group(1) for m in re.finditer(rb"(?:let |,)([\w$]+)=" + re.escape(mascot.group(1)) + rb"[,;]", tail)}
+    # 2.1.332 extracts the mascot into a helper which returns that element.
+    # Follow only that helper's calls, rather than accepting arbitrary elements
+    # with fullscreen props. Both the helper and the title live in this module.
+    functions = list(re.finditer(rb"function ([\w$]+)\([^)]*\)\{", module[:offset - start]))
+    if functions:
+        function = functions[-1]
+        tail = module[offset - start:]
+        boundary = re.search(rb"\bfunction [\w$]+\(", tail)
+        body_tail = tail[:boundary.start()] if boundary else tail
+        if re.search(rb"return " + re.escape(mascot.group(1)) + rb"\}", body_tail):
+            helper = re.compile(
+                rb"([\w$]+)=[\w$]+\(" + re.escape(function.group(1))
+                + rb",\{fullscreen:[\w$]+,oneShotsAllowed:[\w$]+,ultra:"
+            )
+            names.update(m.group(1) for m in helper.finditer(module))
+    # Since 2.1.329 the row can name a copy of the mascot (let xe=Be).
+    for name in tuple(names):
+        names.update(m.group(1) for m in re.finditer(
+            rb"(?:let |,)([\w$]+)=" + re.escape(name) + rb"[,;]", module
+        ))
     row = re.compile(
         rb'flexDirection:"row",gap:2,alignItems:"center",children:\[(?:'
         + b"|".join(re.escape(n) for n in names)
@@ -246,10 +263,37 @@ def main():
     finally:
         shutil.rmtree(build_dir, ignore_errors=True)
 
-    # Each copy is close to 300 MB. Running sessions keep their unlinked copy.
-    for other in output.parent.iterdir():
-        if other != output and not other.name.startswith(".build-"):
+    # Keep one prior working version until its replacement has passed validation.
+    # Only touch our numeric release files, never unknown files in this directory.
+    releases = sorted(
+        (p for p in output.parent.iterdir()
+         if re.fullmatch(r"\d+(?:\.\d+)+", p.name) and p != output
+         and p.is_file() and not p.is_symlink()),
+        key=lambda p: p.stat().st_mtime, reverse=True,
+    )
+    previous = None
+    for candidate in releases:
+        if os.access(candidate, os.X_OK):
+            try:
+                version = subprocess.run(
+                    [candidate, "--version"], capture_output=True, check=True, timeout=60,
+                ).stdout.split()
+                if version and version[0].decode() == candidate.name:
+                    previous = candidate
+                    break
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+    keep = {output.name}
+    if previous:
+        keep.add(previous.name)
+    for other in releases:
+        if other.name not in keep:
             other.unlink()
+    for marker in output.parent.iterdir():
+        if (re.fullmatch(r"\d+(?:\.\d+)+\.failed", marker.name)
+                and not marker.is_symlink() and marker.is_file()
+                and (marker.name[:-7] not in keep or marker.name == output.name + ".failed")):
+            marker.unlink()
 
 
 if __name__ == "__main__":

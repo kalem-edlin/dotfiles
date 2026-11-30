@@ -177,6 +177,10 @@
     "type": "command",
     "command": "python3 \"$HOME/.config/claudef/ccline/statusline.py\""
   },
+  "fileSuggestion": {
+    "type": "command",
+    "command": "\"$HOME/.config/file-mentions/claude-suggest\""
+  },
   "enabledPlugins": {
     "pyright-lsp@claude-plugins-official": true,
     "typescript-lsp@claude-plugins-official": true,

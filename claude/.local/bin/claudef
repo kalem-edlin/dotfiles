@@ -25,8 +25,117 @@ prompt_link="$profile/communication.md"
 prompt=""
 native_ccline="$HOME/.claude/ccline"
 
-# Build the shared communication prompt. Operational references such as
-# agents/upstream_audit.md are deliberately not system instructions.
+# A release is usable only if the executable still reports its own version.
+# In particular, patcher mtime is not a reason to discard a prior good build.
+validate_binary() {
+  python3 - "$1" "$2" <<'PY'
+import subprocess, sys
+try:
+    result = subprocess.run([sys.argv[1], "--version"], stdin=subprocess.DEVNULL,
+                            capture_output=True, check=True, timeout=60)
+    words = result.stdout.decode().split()
+    sys.exit(0 if words and words[0] == sys.argv[2] else 1)
+except (OSError, ValueError, subprocess.SubprocessError):
+    sys.exit(1)
+PY
+}
+
+cache_fresh() {
+  # Some /bin/sh implementations compare -nt at whole-second resolution.
+  python3 - "$1" "$stock" "$patcher" <<'PY'
+from pathlib import Path
+import sys
+try:
+    artifact, stock, patcher = (Path(p).stat().st_mtime_ns for p in sys.argv[1:])
+    sys.exit(0 if artifact >= max(stock, patcher) else 1)
+except OSError:
+    sys.exit(1)
+PY
+}
+
+remember_good() {
+  mkdir -p "$cache"
+  printf '%s\n' "$(basename "$1")" > "$cache/.last-good.tmp.$$"
+  mv "$cache/.last-good.tmp.$$" "$cache/.last-good"
+}
+
+last_good() {
+  python3 - "$cache" <<'PY'
+from pathlib import Path
+import os, re, subprocess, sys
+cache = Path(sys.argv[1])
+if not cache.is_dir():
+    sys.exit(1)
+try:
+    preferred = (cache / ".last-good").read_text().strip()
+except OSError:
+    preferred = ""
+candidates = sorted((p for p in cache.iterdir()
+                     if re.fullmatch(r"\d+(?:\.\d+)+", p.name)
+                     and p.is_file() and not p.is_symlink()),
+                    key=lambda p: (p.name == preferred, p.stat().st_mtime), reverse=True)
+for binary in candidates:
+    if not os.access(binary, os.X_OK):
+        continue
+    try:
+        result = subprocess.run([binary, "--version"], stdin=subprocess.DEVNULL,
+                                capture_output=True, check=True, timeout=60)
+        words = result.stdout.decode().split()
+        if words and words[0] == binary.name:
+            print(binary)
+            sys.exit(0)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+sys.exit(1)
+PY
+}
+
+build_current() {
+  printf '%s\n' "claudef: building the mascot-free copy of Claude $version..." >&2
+  log=$(mktemp)
+  if python3 "$patcher" "$stock" "$patched" 2>"$log" && validate_binary "$patched" "$version"; then
+    cat "$log" >&2
+    rm -f "$log" "$patched.failed"
+    remember_good "$patched"
+    return 0
+  fi
+  printf '%s\n' "claudef: build or executable validation failed for Claude $version." >> "$log"
+  mkdir -p "$cache"
+  mv "$log" "$patched.failed"
+  return 1
+}
+
+if [ "${1:-}" = repair ]; then
+  if [ "$#" -ne 1 ]; then
+    printf '%s\n' 'Usage: claudef repair' >&2
+    exit 2
+  fi
+  stock=$(realpath "$(command -v claude)")
+  version=$(basename "$stock")
+  cache="${XDG_CACHE_HOME:-$HOME/.cache}/claudef/bin"
+  patched="$cache/$version"
+  patcher="$plugin_dir/patch-startup.py"
+  repo=$(git -C "$plugin_dir" rev-parse --show-toplevel 2>/dev/null || printf '%s' "$plugin_dir")
+  tests="$repo/claude/tests"
+  printf '%s\n' "claudef: asking stock Claude $version to repair only the startup patcher and its regression tests." >&2
+  (
+    cd "$repo"
+    exec env -u CLAUDE_CONFIG_DIR "$stock" -p --dangerously-skip-permissions \
+      --safe-mode --strict-mcp-config --setting-sources '' \
+      --no-session-persistence --tools Read,Edit,Write,Bash -- \
+      "Repair $patcher for the installed stock Claude binary $stock. You may edit ONLY $patcher and dedicated regression tests under $tests. Inspect the binary locally, fix startup mascot/title matching, and add regression coverage. Keep strict unique row matching and all existing patches, signing, validation, and bounded last-good retention. Do not modify stock Claude, the wrapper, settings, documentation, or unrelated files. Do not commit, invoke another AI, or make paid API calls. Run the dedicated tests. Stop with a nonzero command result if repair or tests fail. The wrapper will run the tests and rebuild/validate the patched executable after you finish."
+  ) || { status=$?; exit "$status"; }
+  python3 -m unittest discover -s "$tests" -p 'test_*.py' || { status=$?; exit "$status"; }
+  if ! build_current; then
+    cat "$patched.failed" >&2
+    exit 1
+  fi
+  printf '%s\n' "claudef: repaired and validated Claude $version. Restart your claudef session to use it." >&2
+  exit 0
+fi
+
+# Build the shared communication prompt. Other files under agents/ are
+# deliberately not system instructions.
 if [ -r "$prompt_link" ]; then
   agents_dir=$(dirname "$(realpath "$prompt_link")")
   prompt_dir="${XDG_STATE_HOME:-$HOME/.local/state}/focus-agents"
@@ -72,37 +181,32 @@ done
 claude_bin=claude
 if [ "$interactive" = 1 ]; then
   stock=$(realpath "$(command -v claude)")
-  patched="${XDG_CACHE_HOME:-$HOME/.cache}/claudef/bin/$(basename "$stock")"
+  version=$(basename "$stock")
+  cache="${XDG_CACHE_HOME:-$HOME/.cache}/claudef/bin"
+  patched="$cache/$version"
   patcher="$plugin_dir/patch-startup.py"
-  # Build once per stock binary and patcher version. The build takes a few
-  # seconds, so say so first. A failed build saves its error in a marker, so
-  # the release is not retried; every launch until the next release or
-  # patcher change runs stock and prints a command that fixes the patcher.
-  if { [ ! "$patched" -nt "$stock" ] || [ ! "$patched" -nt "$patcher" ]; } &&
-    { [ ! "$patched.failed" -nt "$stock" ] || [ ! "$patched.failed" -nt "$patcher" ]; }; then
-    printf '%s\n' "claudef: building the mascot-free copy of claude $(basename "$stock"), once per release..." >&2
-    # Not next to $patched: a successful build deletes everything else there.
-    log=$(mktemp)
-    if python3 "$patcher" "$stock" "$patched" 2>"$log"; then
-      cat "$log" >&2
-      rm -f "$log"
-    else
-      mkdir -p "$(dirname "$patched")"
-      mv "$log" "$patched.failed"
-    fi
+  current_ok=0
+  if cache_fresh "$patched" && validate_binary "$patched" "$version"; then
+    current_ok=1
   fi
-  if [ -f "$patched.failed" ] && [ "$patched.failed" -nt "$stock" ] && [ "$patched.failed" -nt "$patcher" ]; then
-    error=$(tail -n 1 "$patched.failed" | tr -d '"$`\\')
-    error=${error#patch-startup: }
-    repo=$(git -C "$plugin_dir" rev-parse --show-toplevel 2>/dev/null || printf '%s' "$plugin_dir")
-    version=$(basename "$stock")
-    printf '%s\n' \
-      "claudef: the mascot-free build does not fit claude $version (${error:-unknown error}); running stock." \
-      'claudef: to fix the patcher, run:' \
-      "  cd $repo && claudef -p \"claude/.config/claudef/patch-startup.py fails on claude $version: ${error:-see its output}. Find what changed in the new binary and fix the patcher so it builds again. Do not commit.\"" >&2
+  # Retry only for a new release or changed patcher, never by invoking AI.
+  if [ "$current_ok" = 0 ] && ! cache_fresh "$patched.failed"; then
+    if build_current; then current_ok=1; fi
   fi
-  if [ -x "$patched" ] && [ "$patched" -nt "$stock" ] && [ "$patched" -nt "$patcher" ]; then
+  if [ "$current_ok" = 1 ]; then
     claude_bin=$patched
+    remember_good "$patched"
+  elif previous=$(last_good); then
+    claude_bin=$previous
+    printf '%s\n' \
+      "claudef: Claude $version could not be patched; using last-good patched Claude $(basename "$previous")." \
+      'claudef: run `claudef repair` in a separate thread to get the latest Claude features.' >&2
+  else
+    printf '%s\n' \
+      "claudef: Claude $version could not be patched and no valid last-good build exists; running current stock Claude $version with your profile intact." \
+      'claudef: run `claudef repair` in a separate thread to restore the mascot-free build.' >&2
+  fi
+  if [ "$claude_bin" != claude ]; then
     # The patched build draws this file between its title and startup notices.
     art="${agents_dir:-}/startup-art.ansi"
     if [ -r "$art" ]; then
