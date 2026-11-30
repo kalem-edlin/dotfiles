@@ -67,6 +67,7 @@ func onThread(t *testing.T, m model, id string) model {
 
 func TestThreadRowOrder(t *testing.T) {
 	m, _ := newThreadTest(t, false)
+	m = send(t, m, "ctrl+b") // All worktrees scope: unopened worktrees show too
 	got := matchRoots(m)
 	want := []string{
 		"thread:" + thBare, "/dev/content-engine-9", "/dev/yap-trial", "$3", "/dev/content-engine-7",
@@ -304,7 +305,8 @@ func TestThreadMovesAndOtherRows(t *testing.T) {
 // shows under All only. A query finds threads by provider, id or root.
 func TestThreadFilters(t *testing.T) {
 	m, _ := newThreadTest(t, false)
-	m = send(t, m, "tab") // first repo in tab order: the current worktree's, dotfiles
+	m = send(t, m, "ctrl+b") // All worktrees scope: unopened worktrees show too
+	m = send(t, m, "tab")    // first repo in tab order: the current worktree's, dotfiles
 	got := matchRoots(m)
 	if !slices.Equal(got, []string{"/dev/dotfiles", "thread:" + thCur}) {
 		t.Errorf("dotfiles filter: %v", got)
