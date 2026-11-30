@@ -14,10 +14,6 @@ SID="$1"
 MAX_APP_ICONS=8
 # How far each app icon slides under the previous one (px)
 APP_ICON_OVERLAP=6
-APP_LINK_SIZE=12
-# Icons back up this far on each side of a link dot, which centers the dot
-# on the overlap (keep OVERLAP + LINK_SIZE even)
-APP_LINK_SHIFT=$(((APP_ICON_OVERLAP + APP_LINK_SIZE) / 2))
 
 args=()
 
@@ -50,22 +46,13 @@ fi
 
 for ((n = 0; n < MAX_APP_ICONS; n++)); do
     if [ "$n" -lt "$count" ]; then
-        left=$([ "$n" -eq 0 ] && echo 0 || echo "-$APP_LINK_SHIFT")
-        right=$([ "$n" -eq $((count - 1)) ] && echo 2 || echo "-$APP_LINK_SHIFT")
+        # Each icon after the first slides under the previous one
+        left=$([ "$n" -eq 0 ] && echo 0 || echo "-$APP_ICON_OVERLAP")
+        right=$([ "$n" -eq $((count - 1)) ] && echo 2 || echo 0)
         args+=(--set space.$SID.app.$n drawing=on label="${icons[$n]}" \
                padding_left="$left" padding_right="$right")
     else
         args+=(--set space.$SID.app.$n drawing=off)
-    fi
-    # Link dot after icon n: icon n backs up (negative padding_right), the dot
-    # takes its width, and icon n+1 backs up again (negative padding_left), so
-    # the icons overlap by APP_ICON_OVERLAP with the dot centered on the seam.
-    if [ "$n" -lt $((MAX_APP_ICONS - 1)) ]; then
-        if [ "$n" -lt $((count - 1)) ]; then
-            args+=(--set space.$SID.app.$n.link drawing=on padding_left=0 padding_right=0)
-        else
-            args+=(--set space.$SID.app.$n.link drawing=off)
-        fi
     fi
 done
 

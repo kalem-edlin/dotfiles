@@ -13,7 +13,6 @@ MAX_APP_ICONS=8
 APP_ICON_SIZE=20
 # Must match plugins/aerospace.sh
 APP_ICON_OVERLAP=6
-APP_LINK_SIZE=12
 
 for sid in $ALLOWED_WORKSPACES; do
   sketchybar --add item space.$sid left \
@@ -44,22 +43,6 @@ for sid in $ALLOWED_WORKSPACES; do
       label.y_offset=-1 \
       background.drawing=off \
       click_script="aerospace workspace $sid"
-
-    # Link dot on the seam between this icon and the next one
-    if [ "$n" -lt $((MAX_APP_ICONS - 1)) ]; then
-      sketchybar --add item space.$sid.app.$n.link left \
-        --set space.$sid.app.$n.link \
-        drawing=off \
-        icon.drawing=off \
-        label.drawing=off \
-        width=$APP_LINK_SIZE \
-        padding_right=0 \
-        background.drawing=on \
-        background.color=$APP_LINK_COLOR \
-        background.height=$APP_LINK_SIZE \
-        background.y_offset=-1 \
-        background.corner_radius=$((APP_LINK_SIZE / 2))
-    fi
   done
 
   sketchybar --add bracket space_chip.$sid space.$sid "/space\\.$sid\\.app\\..*/" \
