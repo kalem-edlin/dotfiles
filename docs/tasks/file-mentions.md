@@ -50,8 +50,14 @@ empty directories or directories containing only ignored files.
 Ranking uses asynchronous `fzf --filter` over that cached list. A 25 ms delay
 combines rapid keystrokes; changing the query or dismissing Blink cancels
 obsolete jobs. fzf never opens its own picker.
-It includes hidden dotfiles, respects ignore files, and uses the same generated
-folder exclusions as the existing Neovim file picker. It caches the full path
+It includes hidden dotfiles and gitignored files. What it hides comes from one
+shared ignore list, `~/.config/file-mentions/ignore` (gitignore syntax, stowed
+from `file-mentions/` in this repo), plus `.git` and a repo's own `.ignore` or
+`.fdignore`. pif's `fuzzy-files.ts` extension and Claude Code's
+`fileSuggestion` script (`claude-suggest` in the same folder) read the same
+list. Decision (2026-11-24): the list replaces `.gitignore` for `@` search,
+because gitignored files are sometimes exactly what a prompt needs to mention.
+When unwanted paths show up, add them to the list. It caches the full path
 list for four seconds. `:FileMentionsRefresh` clears that cache immediately.
 Filtering precedes the 150-result cap, so narrowing the query can find files
 anywhere in a large project. The menu displays seven of those results at once.

@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Claude Code fileSuggestion command: @ file completions that use the shared
+# ignore list (~/.config/file-mentions/ignore) instead of .gitignore, like
+# nvim/lua/file_mentions.lua and pif's fuzzy-files extension. Ranking follows
+# pif's fuzzy-files.ts (directory prefixes, directory names, collapse, top
+# level).
+#
+# Contract: JSON {"query": "..."} on stdin, newline-separated paths on stdout.
+# Claude shows at most 15 and stops waiting after five seconds.
+# A typed "~/" is matched literally here, never expanded by the shell.
+# shellcheck disable=SC2088
+set -uo pipefail
+
+query="$(jq -r '.query // ""' 2>/dev/null)"
+project="$(cd -P "${CLAUDE_PROJECT_DIR:-$PWD}" 2>/dev/null && pwd)" || exit 0
+
+# Port of resolveQuery: when the typed prefix names a real directory, search
+# there with only the rest as the query, and keep the prefix exactly as typed
+# (including ~/). Otherwise match the whole query against the project, so
+# `lua/fm` still finds nvim/lua/file_mentions.lua.
+[[ $query == "~" ]] && query="~/"
+prefix="" search="$query"
+if [[ $query == */* ]]; then prefix="${query%/*}/" search="${query##*/}"; fi
+[[ $prefix =~ [[:cntrl:]\"] ]] && exit 0
+case $prefix in
+  "~/"*) directory="$HOME/${prefix:2}" ;;
+  /*) directory="$prefix" ;;
+  *) directory="$project/$prefix" ;;
+esac
+if ! directory="$(cd -P "$directory" 2>/dev/null && pwd)"; then
+  [[ $prefix == [/~]* || "/$prefix" == */./* || "/$prefix" == */../* ]] && exit 0
+  directory="$project" prefix="" search="$query"
+fi
+cd "$directory" || exit 0
+
+ledger="${FILE_MENTIONS_IGNORE:-$HOME/.config/file-mentions/ignore}"
+args=(--type f --type d --hidden --color never --no-ignore-vcs --exclude .git)
+[[ -r $ledger ]] && args+=(--ignore-file "$ledger")
+# Directories outside the project (../, ~/, /) can be huge trees.
+[[ "$directory/" == "$project/"* ]] || args+=(--max-depth 3)
+
+# fd ends directories with a slash. Paths with control characters or double
+# quotes cannot be written as mentions, so they are dropped.
+list() { fd "${args[@]}" "$@" | sed 's#^\./##' | LC_ALL=C grep -v '["[:cntrl:]]' | LC_ALL=C sort -u; }
+emit() { awk -v prefix="$prefix" '{ print prefix $0 }'; }
+
+# An empty query lists only the top level, dotfiles last, as pif does.
+if [[ -z $search ]]; then
+  list --max-depth 1 | awk '/^\./ { hidden[n++] = $0; next } { print } END { for (i = 0; i < n; i++) print hidden[i] }' | head -15 | emit
+  exit 0
+fi
+
+listing="$(mktemp "${TMPDIR:-/tmp}/claude-suggest.XXXXXX")" || exit 0
+trap 'rm -f "$listing"' EXIT
+list > "$listing"
+
+# fzf's path scheme scores a match before the last slash as a parent-directory
+# match, which ranked Daily/ below .smart-env/Daily_x.json for "Daily". Rank
+# directories by their bare names, restore the slash, then collapse: a
+# matching directory stands in for everything beneath it.
+sed 's#/$##' "$listing" |
+  FZF_DEFAULT_OPTS="" FZF_DEFAULT_OPTS_FILE="" fzf --filter "$search" --scheme=path -i |
+  awk -v listing="$listing" '
+    BEGIN { while ((getline p < listing) > 0) if (p ~ /\/$/) dir[substr(p, 1, length(p) - 1)] = 1 }
+    {
+      p = ($0 in dir) ? $0 "/" : $0
+      out[n++] = p
+      if (p ~ /\/$/) matched[p] = 1
+    }
+    END {
+      for (i = 0; i < n && shown < 15; i++) {
+        p = out[i]; body = substr(p, 1, length(p) - 1); keep = 1
+        for (j = 1; j <= length(body); j++)
+          if (substr(body, j, 1) == "/" && (substr(p, 1, j) in matched)) { keep = 0; break }
+        if (keep) { print p; shown++ }
+      }
+    }' | emit
+
+# No match is an empty list, not a failure.
+exit 0

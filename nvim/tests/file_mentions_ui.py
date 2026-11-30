@@ -29,7 +29,8 @@ def main():
     # A test editor must never overwrite the real tmux pane's restore state.
     os.environ.pop("TMUX_PANE", None)
     with tempfile.TemporaryDirectory(prefix="nvim-mentions-ui-") as directory, \
-            tempfile.TemporaryDirectory(prefix=".nvim-mentions-home-", dir=Path.home()) as home_directory:
+            tempfile.TemporaryDirectory(prefix=".nvim-mentions-home-", dir=Path.home()) as home_directory, \
+            tempfile.TemporaryDirectory(prefix="nvim-mentions-ignore-") as ignore_directory:
         root = Path(directory)
         home_fixture = Path(home_directory)
         (home_fixture / "notes").mkdir()
@@ -42,6 +43,10 @@ def main():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("fixture\n")
         (root / ".gitignore").write_text("ignored.md\n")
+        # A fixture shared ignore list; .gitignore no longer hides anything.
+        ignore_list = Path(ignore_directory) / "ignore"
+        ignore_list.write_text("node_modules\ndist\n.DS_Store\n")
+        os.environ["FILE_MENTIONS_IGNORE"] = str(ignore_list)
         (root / "empty").mkdir()
         (root / "folder with spaces").mkdir()
         nvim = pynvim.attach("child", argv=[
@@ -176,9 +181,9 @@ def main():
             assert ".config/" in labels(), "hidden directories should be offered"
             assert "src/handler.lua" not in labels(), "bare @ must not expand directories"
             assert ".config/tool.json" not in labels(), "hidden directories must remain collapsed"
-            assert all(path in labels() for path in ["src/", ".config/", "empty/", "folder with spaces/"]), labels()
+            assert all(path in labels() for path in ["src/", ".config/", "empty/", "folder with spaces/", "ignored.md"]), labels()
             assert not any(name in labels() for name in [
-                "node_modules/", "dist/", ".git/", "node_modules/noise.js", "dist/noise.js", ".DS_Store", "ignored.md",
+                "node_modules/", "dist/", ".git/", "node_modules/noise.js", "dist/noise.js", ".DS_Store",
             ]), labels()
             menu_config = lua("return vim.api.nvim_win_get_config("
                               "require('blink.cmp.completion.windows.menu').win:get_win())")

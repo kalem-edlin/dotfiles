@@ -3,6 +3,11 @@
 -- plugin manager or a Blink UI.
 package.path = vim.fn.getcwd() .. "/nvim/lua/?.lua;" .. package.path
 
+-- A fixture shared ignore list, so the user's real list never changes results.
+local ignore_list = vim.fn.tempname()
+vim.fn.writefile({ ".DS_Store", "node_modules", "dist", ".cache", ".venv" }, ignore_list)
+vim.env.FILE_MENTIONS_IGNORE = ignore_list
+
 local source = require("file_mentions")
 local test = source._test
 
@@ -174,7 +179,7 @@ check("infers roots for repositories, standalone files, prompts, unnamed buffers
   vim.fn.delete(temp)
 end)
 
-check("scanner includes hidden files, honours fd ignores, and excludes generated trees", function()
+check("scanner includes hidden and gitignored files and hides the shared ignore list", function()
   test.reset()
   local root = make_dir()
   local bufnr = buffer(root .. "/prompt.md")
@@ -195,14 +200,16 @@ check("scanner includes hidden files, honours fd ignores, and excludes generated
   assert(contains(argv, "f") and contains(argv, "d"), "fd must include files and directories")
   assert(contains(argv, "--hidden"), "fd must include hidden files")
   assert(not contains(argv, "--max-depth"), "fd must search the whole project")
-  assert(not contains(argv, "--no-ignore"), "fd must retain .gitignore handling")
-  for _, excluded in ipairs({ ".git", "node_modules", "dist", ".cache", ".venv" }) do
-    local found = false
+  assert(not contains(argv, "--no-ignore"), "fd must retain .ignore and .fdignore handling")
+  assert(contains(argv, "--no-ignore-vcs"), "fd must offer gitignored files")
+  local function pair(flag, value)
     for index = 1, #argv - 1 do
-      if argv[index] == "--exclude" and argv[index + 1] == excluded then found = true end
+      if argv[index] == flag and argv[index + 1] == value then return true end
     end
-    assert(found, "missing generated-tree exclusion: " .. excluded)
+    return false
   end
+  assert(pair("--exclude", ".git"), "fd must always hide .git")
+  assert(pair("--ignore-file", ignore_list), "fd must read the shared ignore list")
   equal(calls[1].opts.cwd, canonical(root))
   equal(results[1].items[1].textEdit.newText, "@.hidden.md")
   cleanup(root)
@@ -235,11 +242,13 @@ check("lists only top-level entries for an empty query with either scanner", fun
     -- ripgrep lists only files, so its fallback cannot offer empty directories.
     local expected = { "src/", ".config/" }
     if not fallback then vim.list_extend(expected, { "empty/", "folder with spaces/", "negated/" }) end
+    -- .gitignore no longer hides anything; .ignore and the shared list still do.
+    table.insert(expected, "ignored/")
     for _, path in ipairs(expected) do
       assert(contains(labels, path), "missing path: " .. path)
     end
     equal(#vim.tbl_filter(function(path) return path == "src/" end, labels), 1)
-    for _, path in ipairs({ ".git/", "ignored/", "ignored/noise", "rgignored/", "node_modules/", "node_modules/noise", "src/nested/", "src/nested/one.lua", '.config/tool.json', 'unsafe"dir/' }) do
+    for _, path in ipairs({ ".git/", "ignored/noise", "rgignored/", "node_modules/", "node_modules/noise", "src/nested/", "src/nested/one.lua", '.config/tool.json', 'unsafe"dir/' }) do
       assert(not contains(labels, path), "excluded path: " .. path)
     end
     local ranked
@@ -462,7 +471,7 @@ check("scans explicit directory prefixes and accepts nested traversal with eithe
     end
 
     local labels = vim.tbl_map(function(item) return item.label end, complete("@../"))
-    for _, path in ipairs({ "../LICENSE", "../parent.md", "../.hidden.md", "../sibling/", "../project/" }) do
+    for _, path in ipairs({ "../LICENSE", "../parent.md", "../.hidden.md", "../sibling/", "../project/", "../ignored/" }) do
       assert(contains(labels, path), "missing ancestor path: " .. path)
     end
     for _, path in ipairs({ "../.git/", "../project/.git/", "../node_modules/", "../node_modules/noise.md", "../dist/noise.md", "../ignored/noise.md", "../sibling/deep/note.md", "../project/local.md" }) do
@@ -699,13 +708,13 @@ check("lists fixture home directories with literal tilde prefixes using either s
     local bare = complete("@~")
     equal(vim.tbl_map(function(item) return item.label end, bare),
       vim.tbl_map(function(item) return item.label end, complete("@~/")))
-    for _, path in ipairs({ "~/home.md", "~/.hidden.md", "~/docs/", "~/folder with spaces/", not fallback and "~/empty/" or nil }) do
+    for _, path in ipairs({ "~/home.md", "~/.hidden.md", "~/docs/", "~/folder with spaces/", "~/ignored/", not fallback and "~/empty/" or nil }) do
       local item = item_with_label(bare, path)
       assert(not item.textEdit.newText:find(homedir, 1, true), "never insert the expanded home path")
     end
     equal(item_with_label(bare, "~/home.md").textEdit.newText, "@~/home.md")
     local labels = vim.tbl_map(function(item) return item.label end, bare)
-    for _, path in ipairs({ "~/ignored/", "~/node_modules/", "~/.git/", "~/docs/readme.md", "local.md" }) do
+    for _, path in ipairs({ "~/node_modules/", "~/.git/", "~/docs/readme.md", "local.md" }) do
       assert(not contains(labels, path), "unexpected home path: " .. path)
     end
     equal(vim.tbl_map(function(item) return item.label end, complete("@~/docs/")), { "~/docs/nested/", "~/docs/readme.md" })

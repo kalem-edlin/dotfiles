@@ -1,0 +1,28 @@
+# Paths hidden from @ file mentions in nvim, pif and Claude Code.
+#
+# This list replaces .gitignore for @ search: gitignored files show up unless a
+# pattern here hides them. Gitignore syntax. A repo's own .ignore or .fdignore
+# still applies on top. .git is always hidden.
+#
+# Add a line when something you never want to mention keeps showing up.
+.DS_Store
+node_modules
+dist
+build
+out
+target
+coverage
+.next
+.nuxt
+.svelte-kit
+.turbo
+.vite
+.cache
+.parcel-cache
+.pytest_cache
+__pycache__
+.mypy_cache
+.ruff_cache
+.venv
+venv
+.smart-env

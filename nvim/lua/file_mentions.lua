@@ -12,12 +12,12 @@ local defaults = {
   outside_root_max_depth = 3,
   cache_ttl_ms = 4000,
   rank_delay_ms = 25,
-  excludes = {
-    ".git", ".DS_Store", "node_modules", "dist", "build", "out", "target", "coverage",
-    ".next", ".nuxt", ".svelte-kit", ".turbo", ".vite", ".cache", ".parcel-cache",
-    ".pytest_cache", "__pycache__", ".mypy_cache", ".ruff_cache", ".venv", "venv",
-    ".smart-env",
-  },
+  -- Extra names to hide, on top of the shared ignore list.
+  excludes = {},
+  -- The shared ignore list in gitignore syntax, also read by pif and Claude
+  -- Code. It replaces .gitignore: gitignored files are offered unless listed
+  -- here. nil means $FILE_MENTIONS_IGNORE or ~/.config/file-mentions/ignore.
+  ignore_file = nil,
 }
 
 local cache, runner = {}, nil
@@ -135,6 +135,8 @@ local function argv_for(opts, max_depth)
     local argv = { fd, "--type", "f", "--type", "d", "--color", "never", "--print0" }
     if max_depth then vim.list_extend(argv, { "--max-depth", tostring(max_depth) }) end
     if opts.include_hidden then table.insert(argv, "--hidden") end
+    vim.list_extend(argv, { "--no-ignore-vcs", "--exclude", ".git" })
+    if opts.ignore_file then vim.list_extend(argv, { "--ignore-file", opts.ignore_file }) end
     for _, excluded in ipairs(opts.excludes) do
       table.insert(argv, "--exclude")
       table.insert(argv, excluded)
@@ -147,7 +149,9 @@ local function argv_for(opts, max_depth)
   local argv = { rg, "--files", "--null" }
   if max_depth then vim.list_extend(argv, { "--max-depth", tostring(max_depth) }) end
   if opts.include_hidden then table.insert(argv, "--hidden") end
-  for _, excluded in ipairs(opts.excludes) do
+  table.insert(argv, "--no-ignore-vcs")
+  if opts.ignore_file then vim.list_extend(argv, { "--ignore-file", opts.ignore_file }) end
+  for _, excluded in ipairs(vim.list_extend({ ".git" }, opts.excludes)) do
     table.insert(argv, "--glob")
     table.insert(argv, "!**/" .. excluded)
     table.insert(argv, "--glob")
@@ -215,8 +219,18 @@ end
 local source = {}
 source.__index = source
 
+local function default_ignore_file()
+  local path = vim.env.FILE_MENTIONS_IGNORE
+  if not path or path == "" then path = (uv.os_homedir() or "") .. "/.config/file-mentions/ignore" end
+  return path
+end
+
 function source.new(opts)
-  return setmetatable({ opts = vim.tbl_deep_extend("force", vim.deepcopy(defaults), opts or {}), pending = nil }, source)
+  opts = vim.tbl_deep_extend("force", vim.deepcopy(defaults), opts or {})
+  opts.ignore_file = opts.ignore_file or default_ignore_file()
+  -- A missing list hides nothing extra; fd would only warn about it.
+  if vim.fn.filereadable(opts.ignore_file) == 0 then opts.ignore_file = nil end
+  return setmetatable({ opts = opts, pending = nil }, source)
 end
 
 function source:enabled() return M.is_enabled(vim.api.nvim_get_current_buf()) end
@@ -299,7 +313,7 @@ function source:get_completions(context, callback)
   local project = uv.fs_realpath(M.root(context.bufnr))
   local inside = project and vim.startswith(root .. "/", project .. "/")
   local max_depth = not inside and self.opts.outside_root_max_depth or nil
-  local cache_key = root .. "\0" .. vim.json.encode({ self.opts.include_hidden, self.opts.excludes, max_depth or false })
+  local cache_key = root .. "\0" .. vim.json.encode({ self.opts.include_hidden, self.opts.excludes, self.opts.ignore_file or false, max_depth or false })
   local entry = cache[cache_key]
   if entry and entry.expires > now() then
     rank(entry)

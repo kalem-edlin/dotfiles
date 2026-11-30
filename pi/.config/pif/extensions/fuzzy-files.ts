@@ -28,12 +28,13 @@ const MAX_ITEMS = 150;
 // recursive search stops at this depth.
 const OUTSIDE_ROOT_MAX_DEPTH = 3;
 const CACHE_TTL_MS = 4000;
-const EXCLUDES = [
-	".git", ".DS_Store", "node_modules", "dist", "build", "out", "target", "coverage",
-	".next", ".nuxt", ".svelte-kit", ".turbo", ".vite", ".cache", ".parcel-cache",
-	".pytest_cache", "__pycache__", ".mypy_cache", ".ruff_cache", ".venv", "venv",
-	".smart-env",
-];
+// The shared ignore list (gitignore syntax), also read by nvim and Claude Code.
+// It replaces .gitignore: gitignored files are offered unless listed there.
+// A repo's own .ignore or .fdignore still applies, and .git is always hidden.
+function ignoreFile(): string | null {
+	const path = process.env.FILE_MENTIONS_IGNORE || join(homedir(), ".config", "file-mentions", "ignore");
+	return existsSync(path) ? path : null;
+}
 
 // Same token rules as pi-tui's CombinedAutocompleteProvider.extractAtPrefix.
 const PATH_DELIMITERS = new Set([" ", "\t", '"', "'", "="]);
@@ -201,7 +202,9 @@ async function listing(directory: string, maxDepth: number | null, signal: Abort
 
 	const argv = [fdPath!, "--type", "f", "--type", "d", "--color", "never", "--print0", "--hidden"];
 	if (maxDepth !== null) argv.push("--max-depth", String(maxDepth));
-	for (const excluded of EXCLUDES) argv.push("--exclude", excluded);
+	argv.push("--no-ignore-vcs", "--exclude", ".git");
+	const ignore = ignoreFile();
+	if (ignore) argv.push("--ignore-file", ignore);
 	const stdout = await run(argv, { cwd: directory, okCodes: [0, 1] }, signal);
 	if (stdout === null) return null;
 
