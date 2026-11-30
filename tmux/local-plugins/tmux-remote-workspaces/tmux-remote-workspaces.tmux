@@ -97,9 +97,9 @@ esac
 # (@rw-workspace, pane-scoped cache).
 # Format nesting note: #{b:...} silently no-ops over a nested #{?...}
 # conditional, so the conditional must be OUTERMOST with a plain
-# #{=/17/…:#{b:var}} in each branch (that nesting is verified working).
+# #{=/12/…:#{b:var}} in each branch (that nesting is verified working).
 existing_dir_text="$(tmux show-option -gqv @catppuccin_directory_text 2>/dev/null || true)"
-rw_dir_fmt="#{?#{m:/*,#{pane_title}},#{=/17/…:#{b:pane_title}},#{=/17/…:#{b:@rw-workspace}}}"
+rw_dir_fmt="#{?#{m:/*,#{pane_title}},#{=/12/…:#{b:pane_title}},#{=/12/…:#{b:@rw-workspace}}}"
 case "$existing_dir_text" in
   *'#{?@remote-host,'*) : ;; # already wrapped -- don't nest again
   *'#{?@rw-workspace,'*)

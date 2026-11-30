@@ -590,17 +590,22 @@ type filterChip struct {
 	text, fg, bg string
 }
 
-// renderInputLine draws left (query, prompt or error) with the match count
-// and the prefix cell at the right edge (D20). A filter chip (the repo
-// filter when worktrees exist, D80) follows left after one space, in whatever
-// room left leaves it, truncated or dropped first.
-func renderInputLine(left string, filter filterChip, count string, armed bool, w int) string {
+// renderInputLine draws left (query, prompt or error) with the scope,
+// match count and prefix cell at the right edge. The scope reserves room
+// before the query, truncating on very narrow screens. The repo chip
+// takes the room left over and is truncated or dropped first.
+func renderInputLine(left string, filter filterChip, scope, count string, armed bool, w int) string {
 	cellBg := cellRest
 	if armed {
 		cellBg = cellArmed
 	}
 	countS := paint(count, countFg, "", false)
 	cell := paint("  ", "", cellBg, false)
+	if scope != "" {
+		if room := w - width(countS) - width(cell) - 5; room > 0 {
+			countS = paint(truncate(scope, room), countFg, "", false) + "  " + countS
+		}
+	}
 	right := countS + " " + cell
 	// A space either side of the chip, and the chip's own padding.
 	if fw := w - width(left) - width(right) - 4; filter.text != "" && fw >= minFilterW {

@@ -82,6 +82,10 @@ var wtRoots = []string{
 func newWTTest(t *testing.T) (model, *fakeActions) {
 	f := &fakeActions{next: wtFixture()}
 	m := resize(newModel(f, wtFixture(), nil), 120, 36)
+	// Existing row/lifecycle tests exercise the complete worktree list.
+	// Scope tests construct newModel directly to verify the Sessions default.
+	m.showUnopened = true
+	m.resetList()
 	m.heavy["/dev/content-engine-7"] = []string{"ios", "lfs"}
 	return m, f
 }
@@ -132,8 +136,8 @@ func TestGoldenWorktreeRows(t *testing.T) {
 	}
 }
 
-// One list (V5): every worktree, with or without a session, and the plain
-// session, in last-active order; the cursor one above the current row.
+// With unopened worktrees revealed, the one list (V5) includes every
+// worktree and the plain session in last-active order, cursor one above current.
 // ctrl-w opens the new window prompt (D104, was unbound in D86).
 func TestOneList(t *testing.T) {
 	m, _ := newWTTest(t)
@@ -375,7 +379,9 @@ func TestGoldenWorktreeInputLine(t *testing.T) {
 		long := m.renderInput()
 		m = send(t, m, strings.Split("-and-more", "")...)
 		longer := m.renderInput()
-		lines := []string{all, allQuery, repo, query, long, longer}
+		sessions, _ := newScopeTest()
+		sessions.w = w
+		lines := []string{sessions.renderInput(), all, allQuery, repo, query, long, longer}
 		checkWidths(t, "wt input", lines, w)
 		golden(t, fmt.Sprintf("wt_input_%d", w), plain(lines))
 		if w == 120 {
@@ -395,7 +401,7 @@ func TestWorktreeDefaultCardFallback(t *testing.T) {
 	if cardID(m) != "%agents.1" {
 		t.Errorf("fallback = %q", cardID(m))
 	}
-	m = send(t, m, "ctrl+p", "ctrl+p", "ctrl+p") // content-engine-7
+	m = send(t, m, "ctrl+b", "ctrl+p", "ctrl+p", "ctrl+p") // reveal content-engine-7
 	if rowRoot(m) != "/dev/content-engine-7" || len(m.cards) != 0 || m.sel != 0 {
 		t.Errorf("bare row: %q cards %d", rowRoot(m), len(m.cards))
 	}
@@ -926,7 +932,7 @@ func TestPreviewRest(t *testing.T) {
 	}
 }
 
-// --list prints the rows as the picker opens them and the tab order.
+// --list keeps the complete diagnostic inventory, regardless of UI scope.
 func TestListOutput(t *testing.T) {
 	fakeHeavy["/dev/content-engine-7"] = []string{"ios", "lfs"}
 	defer delete(fakeHeavy, "/dev/content-engine-7")

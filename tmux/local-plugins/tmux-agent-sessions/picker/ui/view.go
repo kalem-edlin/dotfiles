@@ -131,10 +131,12 @@ func (m model) renderInput() string {
 		left = indent + m.query.View()
 	}
 	var chip filterChip
+	var scope string
 	if m.pending == promptNone && m.err == nil && m.busy == "" && m.status == "" {
 		chip = m.filterChip()
+		scope = m.scopeText()
 	}
-	return renderInputLine(left, chip, m.countText(), m.armed, m.w)
+	return renderInputLine(left, chip, scope, m.countText(), m.armed, m.w)
 }
 
 // renderPreview is the first line of the grid area for a worktree row

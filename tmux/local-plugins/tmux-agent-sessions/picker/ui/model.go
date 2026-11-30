@@ -110,15 +110,16 @@ type model struct {
 	query  textinput.Model
 	prompt textinput.Model
 
-	rows      []state.Row          // every worktree and every session no worktree has, display order
-	repo      string               // worktree repo filter, "" for All
-	fullRepo  bool                 // worktree rows show full repo names
-	badges    map[string]repoBadge // per repo name, from the snapshot's worktrees
-	repoW     int                  // full-repo badge width
-	repoOrder []string             // repos in the order tab steps through them, fixed at open (D83)
+	rows         []state.Row          // every worktree and every session no worktree has, display order
+	repo         string               // worktree repo filter, "" for All
+	fullRepo     bool                 // worktree rows show full repo names
+	showUnopened bool                 // false on each open: only rows with tmux sessions
+	badges       map[string]repoBadge // per repo name, from the snapshot's worktrees
+	repoW        int                  // full-repo badge width
+	repoOrder    []string             // repos in the order tab steps through them, fixed at open (D83)
 
 	matches []int   // indexes into rows, display order
-	total   int     // rows that pass the repo filter
+	total   int     // rows that pass the scope and repo filter
 	pos     [][]int // highlight positions per match
 	repoHit []bool  // per match: the query matched the worktree's repo name (D82)
 	cur     int     // cursor in matches
@@ -373,7 +374,7 @@ func (m model) card() (card, bool) {
 	return m.cards[m.sel], true
 }
 
-// refilter recomputes matches for the repo filter, then the query. Matches
+// refilter recomputes matches for the scope and repo filter, then the query. Matches
 // keep the rows' order: a match never re-ranks. A worktree row also matches
 // when the query matches its repo name (D82); repoHit records that, and pos
 // stays nil when only the repo matched. It matches on its directory name
@@ -423,9 +424,13 @@ func rowLabel(r state.Row) string {
 	return ""
 }
 
-// inFilter applies the repo filter: a repo shows only its worktrees, so
-// plain session rows show under All only.
+// inFilter applies the scope, then the repo filter. Sessions scope hides
+// worktrees without a matching tmux session, even when a query matches.
+// A repo shows only its worktrees; plain session rows show under All only.
 func (m model) inFilter(r state.Row) bool {
+	if t, ok := r.(*state.Worktree); ok && t.Session == nil && !m.showUnopened {
+		return false
+	}
 	if m.repo == "" {
 		return true
 	}
@@ -852,8 +857,8 @@ func (m *model) enter() tea.Cmd {
 
 // letterAction runs the action of letter l (D104), the one table behind
 // ctrl-<letter>, C-a <letter> and C-a ctrl-<letter>; bound is false for a
-// letter with no action. n and p move rows, h, j, k and l move cards and t
-// toggles full-repo mode. On a worktree row new windows (w) and sessions
+// letter with no action. n and p move rows, h, j, k and l move cards,
+// b toggles unopened worktrees and t toggles full-repo mode. On a worktree row new windows (w) and sessions
 // (s) start in the worktree's root, and the session actions (R, Q) act on
 // its session, doing nothing when it has none. The worktree lifecycle
 // letters (c, C, x, D) act on a worktree row only (D103).
@@ -885,6 +890,13 @@ func (m *model) letterAction(l rune) (cmd tea.Cmd, bound bool) {
 		m.moveCardRow(1)
 	case 'k':
 		m.moveCardRow(-1)
+	case 'b':
+		if m.hasRepos() {
+			m.showUnopened = !m.showUnopened
+			// Reuse reload's row/card restoration without loading or
+			// rediscovering anything. A hidden selection falls back nearby.
+			m.applyReload(actionMsg{snap: m.snap})
+		}
 	case 't':
 		if m.hasRepos() {
 			m.fullRepo = !m.fullRepo
@@ -1117,9 +1129,28 @@ func (m model) View() tea.View {
 	return v
 }
 
-// countText is matches over the rows that pass the repo filter.
+// countText is matches over the rows that pass the scope and repo filter.
 func (m model) countText() string {
 	return fmt.Sprintf("%d/%d", len(m.matches), m.total)
+}
+
+// scopeText names the scope and accounts for all unopened worktrees in
+// the repo filter, independent of the query. Discovery remains complete.
+func (m model) scopeText() string {
+	if !m.hasRepos() {
+		return ""
+	}
+	n := 0
+	for _, t := range m.snap.Worktrees {
+		if t.Session == nil && (m.repo == "" || t.Repo == m.repo) {
+			n++
+		}
+	}
+	label := "Sessions"
+	if m.showUnopened {
+		label = "All worktrees"
+	}
+	return fmt.Sprintf("%s · %d unopened", label, n)
 }
 
 // filterChip is the repo filter's indicator, shown when any worktree was

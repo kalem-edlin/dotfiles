@@ -5,8 +5,11 @@
 
 set -u
 
-TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WT="$(cd "$TEST_DIR/.." && pwd)/git/.local/bin/wt"
+TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# tests -> tmux-agent-sessions -> local-plugins -> tmux -> repo root. Physical
+# paths (pwd -P) so a run via the ~/.config/tmux symlink still finds the repo.
+REPO_ROOT="$(cd -P "$TEST_DIR/../../../.." && pwd)"
+WT="$REPO_ROOT/git/.local/bin/wt"
 
 for dep in git jq python3; do
   command -v "$dep" >/dev/null 2>&1 || {

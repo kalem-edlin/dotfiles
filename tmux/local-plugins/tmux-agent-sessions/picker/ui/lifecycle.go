@@ -353,9 +353,11 @@ func (m *model) deleteConfirm(msg wtStatusMsg) {
 	}
 }
 
-// showRepo sets the repo filter to t's repo with an empty query, so the
-// list shows that repo's rows only, and keeps the cursor on t.
+// showRepo reveals unopened worktrees, sets the repo filter to t's repo
+// and clears the query, so every linked worktree is visible after a main
+// deletion refusal. The cursor stays on t.
 func (m *model) showRepo(t *state.Worktree) {
+	m.showUnopened = true
 	if m.hasRepos() {
 		m.repo = t.Repo
 	}

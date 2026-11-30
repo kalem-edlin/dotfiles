@@ -32,9 +32,10 @@ func Run(a state.Actions) error {
 	return err
 }
 
-// List writes the list as the picker would open it, one row per line, top
-// to bottom, then the tab order: `agent-picker --list`, for tests and
-// debugging. Heavy symbols are probed inline. Columns are tab-separated:
+// List writes every discovered row, including unopened worktrees, top to
+// bottom, then the tab order: `agent-picker --list`, for tests and debugging.
+// Interactive visibility does not limit this diagnostic inventory.
+// Heavy symbols are probed inline. Columns are tab-separated:
 //
 //	wt   REPO BRANCH-OR-COMMIT DIR SESSION-OR-- MARKERS-OR--
 //	sess NAME

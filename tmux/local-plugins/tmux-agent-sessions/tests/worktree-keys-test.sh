@@ -134,7 +134,11 @@ penv="HOME='$home' AGENT_SESSIONS_DEV_ROOT='$dev' AGENT_SESSIONS_WT='$WT' AGENT_
 pane="" # the picker's pane
 open_picker() {
   pane="$(tmux new-window -d -P -F '#{pane_id}' -t '=home:' "env $penv '$plugin/bin/agent-picker' '$client'")"
-  wait_for "All" || { bad "picker opened"; tmux capture-pane -p -t "$pane"; }
+  wait_for "Sessions" || { bad "picker opened in Sessions scope"; tmux capture-pane -p -t "$pane"; }
+  # Lifecycle fixtures include unopened worktrees. Each picker starts with
+  # session-backed rows only, and Ctrl+B explicitly reveals the full list.
+  tmux send-keys -t "$pane" C-b
+  wait_for "All worktrees" || { bad "Ctrl+B reveals unopened worktrees"; tmux capture-pane -p -t "$pane"; }
 }
 screen() { tmux capture-pane -p -t "$pane" 2>/dev/null; }
 wait_for() { # needle: poll the picker's screen for up to 15 s
