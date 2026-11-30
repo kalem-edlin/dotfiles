@@ -51,6 +51,7 @@ Apply these preferences to your own prose. Follow requested formats and project 
 - Do not speculate on abstractions for future requirements.
 - Do not claim completion without evidence.
 - Never add a co-author to a commit message.
+- The agent creating a temporary worktree owns its cleanup. Preserve needed changes, protect needed detached commits with a named branch, stop its processes, then remove that exact worktree through `wt rm`. If retained, report its path, reason, and next owner. No tmux session does not mean abandoned. `wt rm` moves files to Trash without reclaiming disk space.
 - For completed work, state the outcome and any context I need to act.
 
 ### 4. Deleting files

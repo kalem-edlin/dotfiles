@@ -75,6 +75,27 @@ flag is print-only in the Claude versions against which this profile was
 designed. Test subagent prompt inheritance as its own change if that behavior
 is needed later.
 
+### Startup patch recovery
+
+Interactive `claudef` builds a patched copy of the installed Claude version for
+its startup presentation. If a new Claude release breaks the patch, the launcher
+uses the last successfully patched version and warns with both version numbers.
+Run `claudef repair` in a separate terminal or agent thread to repair the patcher
+and get the latest Claude features. Existing sessions keep their running binary
+until restarted.
+
+`claudef repair` explicitly starts an AI-assisted coding task using the current
+stock Claude. It uses Claude usage and can edit the startup patcher and its
+regression tests, but must not commit or change unrelated files. The launcher
+then rebuilds and validates the patched copy. Restart `claudef` after success.
+Repair is never launched automatically.
+
+If no successful patched copy is available, the launcher warns and uses the
+current stock executable. Focus settings, plugins, hooks, the status line, and
+the shared communication prompt remain active on either executable. Print-mode
+calls and Claude subcommands continue to use current stock rather than an older
+interactive fallback.
+
 ### Agent Bash stdin
 
 Claude Code gives each agent Bash call a socket as stdin, and that socket never
@@ -259,17 +280,10 @@ focus personas here and may replace the active tool set. The second is a
 specialized orchestration mode that changes the system prompt and expects a
 project-local expert catalog.
 
-## Shared communication and provenance
+## Shared communication
 
 Both focus launchers load `agents/communication.md`. Other files under
-`agents/`, including `upstream_audit.md`, are references or skill content and
-are not system instructions.
-
-The communication prompt's upstream inspirations and the
-two Pi derivatives are recorded in `upstream-sources.json`. The profile
-skill links reserve `agents/skills/upstream-audit/SKILL.md` as their canonical
-target. Keep that target present when enabling agent-triggered audits. See
-[`upstream-sources.md`](upstream-sources.md) for the review contract.
+`agents/` are references or skill content and are not system instructions.
 
 ## Implementation map
 
@@ -285,7 +299,6 @@ target. Keep that target present when enabling agent-triggered audits. See
 | Shared subagents | `agents/subagents/`, linked from `pi/.config/pif/agents` and `claude/.config/claudef/agents` |
 | Focus-only keys | `.env` (gitignored), `.env.example` |
 | Profile cleanup and doctor checks | `setup/lib.sh`, `setup/headless-doctor.sh` |
-| Upstream audit | `upstream-sources.json`, `scripts/audit-upstreams.py`, `agents/upstream_audit.md` |
 
 ## Maintenance checks
 

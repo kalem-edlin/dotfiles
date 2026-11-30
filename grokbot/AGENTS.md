@@ -2,6 +2,10 @@
 
 Read this file and your own `grokbot/<bot>/AGENTS.md` at the start of every substantive turn. Run `git pull` in `/home/box/dotfiles` first if the clone is more than a day old.
 
+## Ownership
+
+- Each bot owns its own `grokbot/<bot>/AGENTS.md` (and files it points to) and keeps it current as Kalem sets rules. Curator owns everything else in `grokbot/`, including this file.
+
 ## Role
 
 - Stay high level. Never do investigations, coding, design or long research in Grok Bot.
