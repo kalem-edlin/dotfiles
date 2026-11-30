@@ -31,6 +31,7 @@
 #   backup_conflicts <package> [<package> ...]
 #     For every file stow would place under $HOME for each named package,
 #     move a real (non-repo-symlink) conflict aside before stowing.
+#     Skips `tests` dirs, matching stow_packages' --ignore='^tests$'.
 #     FIRST-.bak protection: if "$target.bak" already exists from a prior
 #     run, it is preserved untouched and the new conflict is moved to a
 #     timestamp-suffixed "$target.bak.<epoch>" instead of overwriting it.
@@ -43,9 +44,9 @@
 #     repository. Mutable runtime files remain.
 #
 #   stow_packages <package> [<package> ...]
-#     Runs `stow --no-folding --restow -d "$DOTFILES_DIR" -t "$HOME"` for
-#     each named package that exists in this repo. Fails (nonzero return)
-#     on the first stow error — never swallowed.
+#     Runs `stow --no-folding --restow --ignore='^tests$' -d "$DOTFILES_DIR"
+#     -t "$HOME"` for each named package that exists in this repo. Fails
+#     (nonzero return) on the first stow error — never swallowed.
 #
 #   refuse_local_only_files <package> [<package> ...]
 #     Fails (nonzero return) when a named package contains a credential or
@@ -320,7 +321,7 @@ backup_conflicts() {
         fi
       fi
     done <<EOF
-$(find "$DOTFILES_DIR/$package" -type f 2>/dev/null)
+$(find "$DOTFILES_DIR/$package" -name tests -prune -o -type f -print 2>/dev/null)
 EOF
   done
   return 0
@@ -361,7 +362,8 @@ stow_packages() {
   for package in "$@"; do
     if [ -d "$DOTFILES_DIR/$package" ]; then
       echo "  -> stowing $package"
-      stow --no-folding --restow -d "$DOTFILES_DIR" -t "$HOME" "$package"
+      # Package test dirs (pi/tests) are repo-only; never link them to ~/tests.
+      stow --no-folding --restow --ignore='^tests$' -d "$DOTFILES_DIR" -t "$HOME" "$package"
     fi
   done
 }

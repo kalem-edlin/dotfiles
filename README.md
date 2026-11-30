@@ -77,8 +77,6 @@ because package names differ across apt, dnf, pacman, zypper, and apk.
   `claudef` and `pif` profiles.
 - [`docs/tmux-remote-workspaces.md`](docs/tmux-remote-workspaces.md) records
   the completed remote-workspace design and its implementation map.
-- [`docs/upstream-sources.md`](docs/upstream-sources.md) defines how local
-  adaptations track and review upstream changes.
 - [`docs/headless-vs-local.md`](docs/headless-vs-local.md) and
   [`docs/headless-workers.md`](docs/headless-workers.md) cover installation
   parity and worker operations.

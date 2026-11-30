@@ -20,18 +20,17 @@ endif
 CONFIG_PACKAGES := aerospace ghostty nvim sketchybar tmux
 
 # Packages that use stow (contain dotfiles for ~) (full local install)
-STOW_PACKAGES := claude git kindavim pi ssh vim zsh
+STOW_PACKAGES := claude file-mentions git pi ssh vim zsh
 
 # Headless variants: CLI-only subsets of the above (no aerospace, ghostty,
-# sketchybar, kindavim — GUI/local-specific). Kept as explicit lists rather
+# sketchybar — GUI/local-specific). Kept as explicit lists rather
 # than derived/filtered from CONFIG_PACKAGES/STOW_PACKAGES so the difference
 # between local and headless package sets stays visible here, not hidden in
 # logic. See docs/headless-vs-local.md for the shared-contract design.
 HEADLESS_CONFIG_PACKAGES := nvim tmux
-HEADLESS_STOW_PACKAGES := claude git pi ssh vim zsh
+HEADLESS_STOW_PACKAGES := claude file-mentions git pi ssh vim zsh
 
 # App settings paths
-CURSOR_USER_DIR := $(HOME)/Library/Application Support/Cursor/User
 OBSIDIAN_DIR := $(HOME)/Library/Mobile Documents/iCloud~md~obsidian/Documents/brain/.obsidian
 OBSIDIAN_VAULT := $(HOME)/Library/Mobile Documents/iCloud~md~obsidian/Documents/brain
 
@@ -153,26 +152,6 @@ install:
 	@# rw (tmux-remote-workspaces dispatcher) lives inside the tmux plugin;
 	@# expose it on PATH so it can be run outside tmux keybindings too
 	@DOTFILES_DIR="$(DOTFILES)" bash -euo pipefail -c '. "$(DOTFILES)/setup/lib.sh"; link_rw'
-	@# Cursor settings
-	@if [ -d "$(DOTFILES)/cursor" ]; then \
-		echo "  → Linking cursor settings"; \
-		for file in settings.json keybindings.json; do \
-			if [ -f "$(DOTFILES)/cursor/$$file" ]; then \
-				if [ -L "$(CURSOR_USER_DIR)/$$file" ]; then \
-					case "$$(readlink "$(CURSOR_USER_DIR)/$$file")" in \
-						"$(DOTFILES)"*) echo "    $$file already linked" ;; \
-						*) echo "    replacing stale $$file symlink"; rm "$(CURSOR_USER_DIR)/$$file"; ln -s "$(DOTFILES)/cursor/$$file" "$(CURSOR_USER_DIR)/$$file" ;; \
-					esac; \
-				elif [ -f "$(CURSOR_USER_DIR)/$$file" ]; then \
-					echo "    backing up $$file"; \
-					mv "$(CURSOR_USER_DIR)/$$file" "$(CURSOR_USER_DIR)/$$file.bak"; \
-					ln -s "$(DOTFILES)/cursor/$$file" "$(CURSOR_USER_DIR)/$$file"; \
-				else \
-					ln -s "$(DOTFILES)/cursor/$$file" "$(CURSOR_USER_DIR)/$$file"; \
-				fi \
-			fi \
-			done \
-		fi
 	@# Obsidian desktop settings (macOS iCloud vault only)
 	@if [ "$$(uname -s)" = "Darwin" ] && [ -d "$(DOTFILES)/obsidian" ]; then \
 		echo "  → Linking obsidian settings"; \
@@ -312,17 +291,6 @@ uninstall:
 			esac; \
 		fi \
 	fi
-	@# Cursor settings
-	@echo "  → Removing cursor settings symlinks"
-	@for file in settings.json keybindings.json; do \
-		if [ -L "$(CURSOR_USER_DIR)/$$file" ]; then \
-			rm "$(CURSOR_USER_DIR)/$$file"; \
-			if [ -f "$(CURSOR_USER_DIR)/$$file.bak" ]; then \
-				mv "$(CURSOR_USER_DIR)/$$file.bak" "$(CURSOR_USER_DIR)/$$file"; \
-				echo "    restored $$file from backup"; \
-			fi \
-		fi \
-	done
 	@echo "✓ Dotfiles removed!"
 
 # Install Homebrew and all packages from Brewfile
@@ -453,7 +421,6 @@ reload:
 	@echo "  → neovim (restart app manually)"
 	@echo "  → vim (restart app manually)"
 	@echo "  → cursor (restart app manually)"
-	@echo "  → kindavim (restart app manually)"
 	@echo "  → claude (restart app/CLI manually)"
 	@echo "  → zsh completions"; rm -f ~/.zcompdump* 2>/dev/null || true
 	@echo "✓ Configs reloaded!"
