@@ -5,8 +5,14 @@ the authority stores an opaque registration. When a committed event matches,
 `claim_locked` (called by ingest inside the authority lock, right after the
 commit) deletes it and returns it, and ingest hands it to the one global
 on_status hook as `subscriptions` in the payload. The core never parses,
-opens, prints or logs the target string; delivery (HTTP, ntfy, anything) is
-the hook's job, with no retry. A registration fires once or expires.
+opens, prints or logs the target string or the secret; delivery (HTTP, ntfy,
+anything) is the hook's job, with no retry. A registration fires once or
+expires.
+
+The url file may hold more than the URL: optional `auth=bearer|hmac`,
+`header=<name>` and `secret=<value>` lines travel the same stdin/file
+channel (never argv, env or a log). The core stores them opaquely beside
+the target and hands them to the hook; only the hook interprets them.
 
 Not a script: rwthreads.py injects `rt`.
 
@@ -17,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import sys
 import uuid
 from typing import Any
@@ -30,6 +37,11 @@ MAX_TTL = 2592000  # 30 days
 MAX_LIVE = 1000
 MAX_TARGET_BYTES = 4096
 MAX_TAG_BYTES = 1024
+MAX_CONFIG_BYTES = 16384  # the whole url file: url plus optional auth lines
+MAX_SECRET_BYTES = 4096
+MAX_HEADER_BYTES = 512
+AUTH_SCHEMES = ("bearer", "hmac")
+HEADER_TOKEN = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")  # RFC 7230 token
 
 SUBSCRIBE_USAGE = ("subscribe <id>|--all --until <status>[,<status>...] --url-file <file>|-\n"
                    "       [--tag <opaque>] [--ttl <seconds>] [--after <sequence>]")
@@ -52,7 +64,10 @@ def _valid(rec):
             and isinstance(rec.get("target"), str) and rec.get("target")
             and (rec.get("thread_id") is None or isinstance(rec.get("thread_id"), str))
             and (rec.get("tag") is None or isinstance(rec.get("tag"), str))
-            and isinstance(rec.get("expires_at"), str))
+            and isinstance(rec.get("expires_at"), str)
+            and rec.get("auth") in (None,) + AUTH_SCHEMES
+            and (rec.get("header") is None or isinstance(rec.get("header"), str))
+            and (rec.get("secret") is None or isinstance(rec.get("secret"), str)))
 
 
 def _names(env):
@@ -88,7 +103,9 @@ def _prune_expired(env, now):
 def claim_locked(env, st, event):
     """Under the authority lock, right after `event` was committed: remove
     and return the matching registrations as hook payload entries
-    `{"subscription_id", "target", "tag"}`. Never raises."""
+    `{"subscription_id", "target", "tag", "auth"?, "header"?, "secret"?}`
+    (the auth fields only when the subscriber supplied a secret). Never
+    raises."""
     out = []
     try:
         names = _names(env)
@@ -118,8 +135,14 @@ def claim_locked(env, st, event):
                 continue
         claimed.sort(key=lambda c: (c[0], c[1]))
         for _c, _i, rec in claimed:
-            out.append({"subscription_id": rec["subscription_id"], "target": rec["target"],
-                        "tag": rec.get("tag")})
+            entry = {"subscription_id": rec["subscription_id"], "target": rec["target"],
+                     "tag": rec.get("tag")}
+            if isinstance(rec.get("secret"), str):
+                entry["auth"] = rec.get("auth")
+                if isinstance(rec.get("header"), str):
+                    entry["header"] = rec.get("header")
+                entry["secret"] = rec["secret"]
+            out.append(entry)
     except Exception:  # noqa: BLE001
         pass
     return out
@@ -215,22 +238,87 @@ def parse_subscribe(args):
     return p
 
 
-def _read_target(url_file):
-    """-> (target, None) or (None, error message). The message never holds
-    the target."""
+def _parse_value(raw, max_bytes):
+    """One config value as printable text, or None. No control characters,
+    no line breaks (a line-based file can only carry one value per line)."""
+    if not raw or len(raw) > max_bytes:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    for ch in text:
+        o = ord(ch)
+        if o < 0x20 or 0x7F <= o <= 0x9F or o in (0x2028, 0x2029):
+            return None
+    return text
+
+
+def _read_url_file(url_file):
+    """-> (cfg, None) or (None, error message). cfg is
+    {target, auth, header, secret}. The message never holds the target, the
+    secret or any other line of the file."""
     try:
         if url_file == "-":
-            raw = sys.stdin.buffer.read(MAX_TARGET_BYTES + 3)
+            raw = sys.stdin.buffer.read(MAX_CONFIG_BYTES + 3)
         else:
             with open(url_file, "rb") as f:
-                raw = f.read(MAX_TARGET_BYTES + 3)
+                raw = f.read(MAX_CONFIG_BYTES + 3)
     except OSError as e:
         return None, "cannot read the url file: %s" % (e.strerror or "error")
-    target = parse_target(raw)
+    lines = raw.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()  # a trailing newline, not an empty config line
+    if not lines:
+        return None, "the url file is empty"
+    if sum(len(l.rstrip(b"\r")) for l in lines) > MAX_CONFIG_BYTES:
+        return None, "the url file must be at most %d bytes" % MAX_CONFIG_BYTES
+    target = parse_target(lines[0].rstrip(b"\r") + b"\n")
     if target is None:
         return None, ("the url must be one non-empty line of at most %d bytes "
                       "without control characters" % MAX_TARGET_BYTES)
-    return target, None
+    cfg = {"target": target, "auth": None, "header": None, "secret": None}
+    for ln in lines[1:]:
+        ln = ln.rstrip(b"\r")
+        key, sep, value = ln.partition(b"=")
+        if not sep or not key:
+            return None, "unexpected line in the url file (expected key=value)"
+        k = key.decode("ascii", "replace").strip()
+        if k not in ("auth", "header", "secret") or cfg.get(k) is not None:
+            return None, "unexpected line in the url file"
+        if k == "auth":
+            v = value.decode("ascii", "replace").strip().lower()
+            if v not in AUTH_SCHEMES:
+                return None, "auth must be bearer or hmac"
+            cfg["auth"] = v
+        elif k == "header":
+            v = value.decode("ascii", "replace").strip()
+            if len(v.encode("utf-8")) > MAX_HEADER_BYTES or not HEADER_TOKEN.match(v):
+                return None, "header must be a single header name without spaces"
+            cfg["header"] = v
+        else:
+            v = _parse_value(value, MAX_SECRET_BYTES)
+            if v is None:
+                return None, ("the secret must be one line of at most %d bytes "
+                              "without control characters" % MAX_SECRET_BYTES)
+            cfg["secret"] = v
+    if (cfg["secret"] is None) != (cfg["auth"] is None):
+        return None, "auth and secret must be given together"
+    if cfg["header"] is not None and cfg["secret"] is None:
+        return None, "header requires a secret (and auth)"
+    return cfg, None
+
+
+def _cfg_text(cfg):
+    """The normalized file content relayed to the authority on stdin."""
+    lines = [cfg["target"]]
+    if cfg["auth"] is not None:
+        lines.append("auth=%s" % cfg["auth"])
+    if cfg["header"] is not None:
+        lines.append("header=%s" % cfg["header"])
+    if cfg["secret"] is not None:
+        lines.append("secret=%s" % cfg["secret"])
+    return "\n".join(lines) + "\n"
 
 
 def _relay_remote_args(args):
@@ -252,13 +340,14 @@ def cmd_subscribe(env, args):
     p = parse_subscribe(args)
     if p is None:
         return rt.usage_error(SUBSCRIBE_USAGE)
-    target, problem = _read_target(p["url_file"])
-    if target is None:
+    cfg, problem = _read_url_file(p["url_file"])
+    if cfg is None:
         rt.err(problem)
         return rt.EX_USAGE
+    target = cfg["target"]
     if not env.is_authority():
         rc, out, errtext = rt.capture_remote(
-            env, ["subscribe"] + _relay_remote_args(args), stdin_text=target + "\n")
+            env, ["subscribe"] + _relay_remote_args(args), stdin_text=_cfg_text(cfg))
         if rc is None or rc == 255:
             rt.err("authority %s unreachable" % env.authority)
             return rt.EX_UNREACHABLE
@@ -309,6 +398,11 @@ def cmd_subscribe(env, args):
             rec = {"schema": SCHEMA, "version": VERSION, "subscription_id": sid,
                    "thread_id": tid, "statuses": until, "after": end, "target": target,
                    "tag": p["tag"], "created_at": rt.iso(now), "expires_at": expires}
+            if cfg["secret"] is not None:
+                rec["auth"] = cfg["auth"]
+                if cfg["header"] is not None:
+                    rec["header"] = cfg["header"]
+                rec["secret"] = cfg["secret"]
             rt.write_private_json(sub_path(env, sid), rec)
             result = {"result": "armed", "subscription_id": sid, "thread_id": tid,
                       "statuses": until, "after": end, "expires_at": expires}

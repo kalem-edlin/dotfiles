@@ -98,6 +98,23 @@ check "stored fields" jqok --arg t "$TA" --arg s "$SID" --arg u "$URL" '
   and .tag == "t1" and (.created_at | type == "string") and (.expires_at | type == "string")
   and (keys | length == 10)' "$(subfile "$SID")"
 
+# --- auth: a subscriber can hand a secret over the same channel ----------------------
+ASECRET="auth-secret-7f0c"
+printf '%s\nauth=bearer\nsecret=%s\n' "$URL" "$ASECRET" >"$SANDBOX/url-auth.txt"
+out="$(sub "$TB" --until done --url-file "$SANDBOX/url-auth.txt" --tag auth-tag)"
+SIDAU="$(jq -r .subscription_id <<<"$out")"
+check "an auth subscribe arms" jqok '.result == "armed"' <<<"$out"
+check "...without echoing the secret" bash -c '! grep -qF "$1" <<<"$2"' _ "$ASECRET" "$out"
+check "auth fields ride with the registration" jqok --arg s "$ASECRET" '
+  .auth == "bearer" and .header == null and .secret == $s and .tag == "auth-tag"
+  and (keys | length == 12)' "$(subfile "$SIDAU")"
+eq "the auth registration is 0600 too" "$(mode_of "$(subfile "$SIDAU")")" "600"
+printf '%s\nauth=hmac\nheader=X-Webhook-Sig\nsecret=%s\n' "$URL" "$ASECRET" >"$SANDBOX/url-hmac.txt"
+out="$(sub "$TB" --until done --url-file "$SANDBOX/url-hmac.txt")"
+SIDHM="$(jq -r .subscription_id <<<"$out")"
+check "hmac auth stores the scheme and the header" jqok --arg s "$ASECRET" '
+  .auth == "hmac" and .header == "X-Webhook-Sig" and .secret == $s' "$(subfile "$SIDHM")"
+
 # A non-matching event leaves it armed; the hook still runs without `subscriptions`.
 SIDB="$(sub "$TB" --until done --url-file "$URLF" | jq -r .subscription_id)"
 evw b awaiting "b asks"
@@ -212,6 +229,20 @@ usage_case "an unknown option" "$TA" --until done --url-file "$URLF" --bogus
 usage_case "an empty url" "$TA" --until done --url-file "$SANDBOX/empty.txt"
 printf 'https://a.invalid/x\nhttps://b.invalid/y\n' >"$SANDBOX/two.txt"
 usage_case "a two-line url" "$TA" --until done --url-file "$SANDBOX/two.txt"
+printf '%s\nsecret=%s\n' "$URL" "$ASECRET" >"$SANDBOX/secret-only.txt"
+usage_case "a secret without auth" "$TA" --until done --url-file "$SANDBOX/secret-only.txt"
+printf '%s\nauth=hmac\n' "$URL" >"$SANDBOX/auth-only.txt"
+usage_case "an auth without a secret" "$TA" --until done --url-file "$SANDBOX/auth-only.txt"
+printf '%s\nauth=jwt\nsecret=%s\n' "$URL" "$ASECRET" >"$SANDBOX/bad-auth.txt"
+usage_case "an unknown auth scheme" "$TA" --until done --url-file "$SANDBOX/bad-auth.txt"
+printf '%s\nauth=bearer\nheader=X Sig\nsecret=%s\n' "$URL" "$ASECRET" >"$SANDBOX/spaced-header.txt"
+usage_case "a header with a space" "$TA" --until done --url-file "$SANDBOX/spaced-header.txt"
+printf '%s\nauth=bearer\nbogus=1\nsecret=%s\n' "$URL" "$ASECRET" >"$SANDBOX/bogus-line.txt"
+usage_case "an unknown config line" "$TA" --until done --url-file "$SANDBOX/bogus-line.txt"
+printf '%s\nauth=bearer\nsecret=%s\nsecret=%s\n' "$URL" "$ASECRET" "$ASECRET" >"$SANDBOX/dup-secret.txt"
+usage_case "a duplicated config line" "$TA" --until done --url-file "$SANDBOX/dup-secret.txt"
+printf 'https://a.invalid/x\nloose\n' >"$SANDBOX/loose-line.txt"
+usage_case "a loose second line" "$TA" --until done --url-file "$SANDBOX/loose-line.txt"
 printf 'https://a.invalid/\001x' >"$SANDBOX/ctl.txt"
 usage_case "a url with a control character" "$TA" --until done --url-file "$SANDBOX/ctl.txt"
 /usr/bin/python3 -c 'print("https://a.invalid/" + "x" * 4090)' >"$SANDBOX/long.txt"
@@ -280,6 +311,15 @@ laptop_rw unsubscribe "$SIDL2" >/dev/null 2>&1
 eq "authority unreachable: unsubscribe exits 6" "$?" "6"
 p2_ssh_up
 check "no state under the laptop's v2 directory holds the url" bash -c '! grep -rqF "$1" "$2" 2>/dev/null' _ "$SECRET" "$L_STATE"
+# Auth config lines relay over the same stdin channel as the url.
+out="$(laptop_rw subscribe "$TC" --until done --url-file "$SANDBOX/url-auth.txt")"
+check "a laptop auth subscription relays and arms on the authority" jqok '.result == "armed"' <<<"$out"
+SIDLH="$(jq -r .subscription_id <<<"$out")"
+check "...with the auth fields stored" jqok --arg s "$ASECRET" '.auth == "bearer" and .secret == $s' "$(subfile "$SIDLH")"
+check "the secret is absent from the recorded ssh argv" bash -c '! grep -qF "$1" "$2"' _ "$ASECRET" "$FAKE_SSH_LOG"
+check "no state under the laptop v2 directory holds the secret" bash -c '! grep -rqF "$1" "$2" 2>/dev/null' _ "$ASECRET" "$L_STATE"
+laptop_rw unsubscribe "$SIDLH" >/dev/null
+check "...and the auth registration can be withdrawn again" test ! -e "$(subfile "$SIDLH")"
 rm -rf "$SUBS"
 
 # --- the shipped hook, end to end against a local receiver --------------------------------------
@@ -287,11 +327,13 @@ RECV_LOG="$SANDBOX/recv.jsonl"
 RECV_PORT="$SANDBOX/recv.port"
 cat >"$SANDBOX/receiver.py" <<'PY'
 #!/usr/bin/python3
-import json, sys, threading, time
+import hashlib, hmac, json, os, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 log, portfile = sys.argv[1], sys.argv[2]
 lock = threading.Lock()
+EXPECT_BEARER = os.environ.get("EXPECT_BEARER")
+EXPECT_HMAC = os.environ.get("EXPECT_HMAC")
 
 
 class H(BaseHTTPRequestHandler):
@@ -302,9 +344,27 @@ class H(BaseHTTPRequestHandler):
 
     def handle_any(self):
         n = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(n).decode("utf-8", "replace")
-        rec = {"method": self.command, "path": self.path, "content_type": self.headers.get("Content-Type"),
-               "body": body, "at": time.time()}
+        raw = self.rfile.read(n)
+        body = raw.decode("utf-8", "replace")
+        # Verify the wake-up credentials the shipped hook is supposed to send.
+        auth_ok = None  # null when the delivery carried no credentials
+        if self.headers.get("Authorization", "").startswith("Bearer "):
+            token = self.headers["Authorization"][len("Bearer "):]
+            auth_ok = EXPECT_BEARER is not None and hmac.compare_digest(token, EXPECT_BEARER)
+        elif self.headers.get("X-Webhook-Sig", "").startswith("t="):
+            fields = dict(kv.partition("=")[::2]
+                          for kv in self.headers["X-Webhook-Sig"].split(","))
+            ts, v1 = fields.get("t", ""), fields.get("v1", "")
+            if EXPECT_HMAC is not None and ts and v1:
+                want = hmac.new(EXPECT_HMAC.encode(), ("%s." % ts).encode() + raw,
+                                hashlib.sha256).hexdigest()
+                auth_ok = hmac.compare_digest(v1, want)
+            else:
+                auth_ok = False
+        rec = {"method": self.command, "path": self.path,
+               "content_type": self.headers.get("Content-Type"),
+               "headers": dict(self.headers.items()),
+               "auth_ok": auth_ok, "body": body, "at": time.time()}
         with lock, open(log, "a") as f:
             f.write(json.dumps(rec) + "\n")
         if self.path.startswith("/hang"):
@@ -326,7 +386,7 @@ with open(portfile, "w") as f:
     f.write(str(srv.server_address[1]))
 srv.serve_forever()
 PY
-/usr/bin/python3 "$SANDBOX/receiver.py" "$RECV_LOG" "$RECV_PORT" >/dev/null 2>&1 &
+EXPECT_BEARER="$ASECRET" EXPECT_HMAC="$ASECRET" /usr/bin/python3 "$SANDBOX/receiver.py" "$RECV_LOG" "$RECV_PORT" >/dev/null 2>&1 &
 RECV_PID=$!
 check "the receiver is listening" wait_for 10 test -s "$RECV_PORT"
 PORT="$(cat "$RECV_PORT")"
@@ -334,13 +394,15 @@ BASE="http://127.0.0.1:$PORT"
 nrecv() { [ -f "$RECV_LOG" ] && wc -l <"$RECV_LOG" | tr -d ' ' || echo 0; }
 recv_is() { [ "$(nrecv)" = "$1" ]; }
 
-# A fake curl first on PATH records argv and the environment, then runs the real curl.
+# A fake curl first on PATH records argv and the environment (and the config
+# it read on stdin), then runs the real curl.
 CURL_LOG="$SANDBOX/curl-calls.log"
-export CURL_LOG
+CURL_STDIN_LOG="$SANDBOX/curl-stdin.log"
+export CURL_LOG CURL_STDIN_LOG
 cat >"$SANDBOX/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 { printf 'ARGV'; printf ' [%s]' "$@"; printf '\n'; env; echo ---; } >>"$CURL_LOG"
-exec /usr/bin/curl "$@"
+tee "$CURL_STDIN_LOG" | /usr/bin/curl "$@"
 EOF
 chmod +x "$SANDBOX/bin/curl"
 
@@ -398,6 +460,41 @@ SS="$(sub --all --until done --url-file <(printf '%s\n' "$BASE/ok/short") | jq -
 ev a done "short text"
 check "third delivery arrives" wait_for 10 recv_is 3
 eq "a short message is sent whole and not truncated" "$(tail -n1 "$RECV_LOG" | jq -c '.body | fromjson | [.message, .message_truncated]')" '["short text",false]'
+
+# --- authenticated wake-ups: bearer and Stripe-style HMAC -------------------------------
+printf '%s\nauth=bearer\nsecret=%s\n' "$BASE/ok/bearer" "$ASECRET" >"$SANDBOX/url-bearer.txt"
+SB="$(sub "$TA" --until awaiting --url-file "$SANDBOX/url-bearer.txt" | jq -r .subscription_id)"
+ev a awaiting "bearer wake"
+check "the bearer delivery arrives" wait_for 10 recv_is 4
+REC="$(tail -n1 "$RECV_LOG")"
+eq "the receiver verified the bearer token" "$(jq -r .auth_ok <<<"$REC")" "true"
+eq "method and path" "$(jq -r '[.method, .path] | join(" ")' <<<"$REC")" "POST /ok/bearer"
+eq "the Authorization header" "$(jq -r '.headers.Authorization' <<<"$REC")" "Bearer $ASECRET"
+check "the bearer header reached curl only via its stdin config" bash -c \
+  'grep -q "Authorization: Bearer $1" "$2"' _ "$ASECRET" "$CURL_STDIN_LOG"
+check "the secret is not in curl's argv" bash -c '! grep "^ARGV" "$1" | grep -qF "$2"' _ "$CURL_LOG" "$ASECRET"
+check "...nor in curl's environment" bash -c '! grep -qF "$1" "$2"' _ "$ASECRET" "$CURL_LOG"
+check "...nor in the webhook log" bash -c '! grep -qF "$1" "$2"' _ "$ASECRET" "$WLOG"
+check "...nor in the core's hook log" bash -c '! grep -qF "$1" "$2"' _ "$ASECRET" "$HLOG"
+check "...and the registration was consumed" test ! -e "$(subfile "$SB")"
+
+# HMAC: a Stripe-style t=<unix>,v1=<hex> signature on a subscriber-chosen header.
+printf '%s\nauth=hmac\nheader=X-Webhook-Sig\nsecret=%s\n' "$BASE/ok/hmac" "$ASECRET" >"$SANDBOX/url-hmac-http.txt"
+SHM="$(sub "$TA" --until done --url-file "$SANDBOX/url-hmac-http.txt" | jq -r .subscription_id)"
+ev a done "hmac wake"
+check "the hmac delivery arrives" wait_for 10 recv_is 5
+REC="$(tail -n1 "$RECV_LOG")"
+eq "the receiver verified the hmac signature" "$(jq -r .auth_ok <<<"$REC")" "true"
+eq "method and path" "$(jq -r '[.method, .path] | join(" ")' <<<"$REC")" "POST /ok/hmac"
+VT="$(jq -r '.headers["X-Webhook-Sig"]' <<<"$REC")"
+check "the signature header is t=<unix>,v1=<64 hex>" /usr/bin/python3 -c '
+import re, sys
+sys.exit(0 if re.fullmatch(r"t=\d+,v1=[0-9a-f]{64}", sys.argv[1]) else 1)' "$VT"
+check "the hmac header reached curl only via its stdin config" bash -c \
+  'grep -q "X-Webhook-Sig: t=" "$1"' _ "$CURL_STDIN_LOG"
+check "the secret still never hits argv, logs or state" bash -c \
+  '! grep "^ARGV" "$2" | grep -qF "$1" && ! grep -qF "$1" "$3" && ! grep -qF "$1" "$4" && ! grep -qF "$1" "$5" && ! grep -rqF "$1" "$6"' _ "$ASECRET" "$CURL_LOG" "$HLOG" "$WLOG" "$A_STATE"
+check "...and the hmac registration was consumed" test ! -e "$(subfile "$SHM")"
 
 # Two subscriptions on one event are delivered in parallel.
 for i in 1 2; do
@@ -461,6 +558,12 @@ echo "{\"event_id\":\"e4\",\"status\":\"done\",\"message\":\"m\",\"subscriptions
 check "a url with a backslash is escaped for the curl config" wait_for 10 recv_is $((before + 1))
 eq "...and arrives as written" "$(tail -n1 "$RECV_LOG" | jq -r .path)" '/ok/a%22b?x=\y'
 check "its log line carries the code" jqok 'select(.event_id == "e4") | .http_code == 200' "$HS/authority/hooks/webhook.log"
+# A hand-written payload that asks for auth without a secret is refused, not
+# sent without auth. (The core never produces this shape.)
+echo '{"event_id":"e5","status":"done","subscriptions":[{"subscription_id":"s12","target":"http://127.0.0.1:1/x","tag":null,"auth":"hmac"}]}' | hook_run
+eq "auth without a secret: logged as invalid_auth, not delivered" \
+  "$(jq -r 'select(.event_id == "e5") | .error' "$HS/authority/hooks/webhook.log")" "invalid_auth"
+eq "...and curl was never started for it" "$(grep -c '^ARGV' "$CURL_LOG")" "1"
 
 # The tracked config enables the shipped hook; the file is executable and has no shell in it.
 check "hooks/on-status-webhook is executable" test -x "$HOOK"

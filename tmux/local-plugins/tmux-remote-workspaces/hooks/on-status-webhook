@@ -3,17 +3,23 @@
 
 The core runs this once per committed status event with the event JSON on
 stdin. When wake-up registrations (`rw threads subscribe`) matched the event,
-the payload also carries `subscriptions`: [{subscription_id, target, tag}].
-This command POSTs one JSON body to every http(s) target with curl. Without
-`subscriptions` it exits at once (it runs for every committed event).
+the payload also carries `subscriptions`: [{subscription_id, target, tag,
+auth?, header?, secret?}]. This command POSTs one JSON body to every http(s)
+target with curl. Without `subscriptions` it exits at once (it runs for every
+committed event).
 
-Secrets: the target URL is read from stdin and handed to curl only inside a
-curl config on curl's stdin (`curl -K -`). It is never in an argv, an
-environment variable, a log line or a file. The log
+Secrets and URLs: the target (and, when the subscriber provided one, the
+secret) are read from stdin and handed to curl only inside a curl config on
+curl's stdin (`curl -K -`). They are never in an argv, an environment
+variable or a log line. The URL rests only in the subscription file (0600,
+see R19); the config itself is a pipe, never a file. `auth=bearer` sends
+`Authorization: Bearer <secret>`; `auth=hmac` sends `t=<unix>,v1=<hex
+HMAC-SHA256 of "<unix>.<body>">` (Stripe-style) in the subscriber-chosen
+`header` (defaults: Authorization, Stripe-Signature). The log
 (<state>/authority/hooks/webhook.log, 0600, rotated at 256 KiB) holds
 {at, event_id, subscription_id, http_code | curl_exit | error} and never the
-URL or the message. No retry: a missed wake is recovered from the journal with
-`rw threads watch`.
+URL, the secret or the message. No retry: a missed wake is recovered from
+the journal with `rw threads watch`.
 
 Body (Content-Type: application/json):
   thread_id, status, message (cut to 2000 characters), message_truncated,
@@ -23,6 +29,8 @@ Body (Content-Type: application/json):
 Python 3.9 stdlib only. Exit 0 unless the payload is unreadable.
 """
 
+import hashlib
+import hmac
 import json
 import os
 import signal
@@ -97,9 +105,29 @@ def target_ok(target):
     return not any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in target)
 
 
-def curl_config(target):
+def _esc(s):
     # Inside double quotes curl reads \\ and \" (and \t \n \r \v) as escapes.
-    return 'url = "%s"\n' % target.replace("\\", "\\\\").replace('"', '\\"')
+    return s.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def curl_config(target, auth, header, secret, body_path):
+    """The curl config (on curl's stdin): the url, and when the subscriber
+    asked for auth, the header with the bearer token or the Stripe-style
+    `t=<unix>,v1=<hex>` HMAC signature over "<unix>.<body>". The URL and the
+    secret exist only inside this string, which is written to a pipe."""
+    lines = ['url = "%s"' % _esc(target)]
+    if auth == "hmac" and isinstance(secret, str) and secret:
+        with open(body_path, "rb") as f:
+            data = f.read()
+        ts = int(time.time())
+        sig = hmac.new(secret.encode("utf-8"), b"%d." % ts + data,
+                       hashlib.sha256).hexdigest()
+        name = header if isinstance(header, str) and header else "Stripe-Signature"
+        lines.append('header = "%s: t=%d,v1=%s"' % (_esc(name), ts, sig))
+    elif isinstance(secret, str) and secret:
+        name = header if isinstance(header, str) and header else "Authorization"
+        lines.append('header = "%s: Bearer %s"' % (_esc(name), _esc(secret)))
+    return "\n".join(lines) + "\n"
 
 
 def body_of(ev, sub):
@@ -170,11 +198,19 @@ def main():
         if not target_ok(target):
             entry["error"] = "unsupported_target"
             continue
+        auth, header, secret = sub.get("auth"), sub.get("header"), sub.get("secret")
+        if auth is None and secret is None:
+            pass  # a subscription without a secret, as before
+        elif auth not in ("bearer", "hmac") or not isinstance(secret, str) or not secret \
+                or (header is not None and not isinstance(header, str)):
+            entry["error"] = "invalid_auth"
+            continue
         try:
             fd, body_path = tempfile.mkstemp(prefix=".webhook-body-", dir=body_dir)  # 0600
             _cleanup.append(body_path)
             with os.fdopen(fd, "w") as f:
                 f.write(json.dumps(body_of(ev, sub), separators=(",", ":")))
+            cfg = curl_config(target, auth, header, secret, body_path)
             argv = ["curl", "-q", "-s", "--max-time", "%.2f" % max_time,
                     "-o", "/dev/null", "-w", "%{http_code}",
                     "-H", "Content-Type: application/json",
@@ -185,7 +221,7 @@ def main():
             entry["error"] = "curl_unavailable"
             continue
         try:
-            proc.stdin.write(curl_config(target).encode("utf-8"))
+            proc.stdin.write(cfg.encode("utf-8"))
             proc.stdin.close()
         except OSError:
             pass
