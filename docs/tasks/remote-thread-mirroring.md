@@ -102,7 +102,7 @@ Not captured: git-ignored files, the real index, stashes and submodule contents 
 
 Statuses are `working`, `awaiting` and `done` (D8), published by the Claude and Pi taps from the same lifecycle signals as tmux agent state. Only the owner commits status. Each event carries `event_id`, `origin_host_id`, `origin_sequence`, `thread_id`, `status`, `message`, `caller_tag`, `root` and an opaque `cursor` (B10). Consumers pass the cursor back unchanged with `--after`; a decimal `--after` is refused in peer topology (exit 64).
 
-**Message.** A `working` event has no message. An `awaiting` or `done` event, a wake and `show` carry all assistant text the agent produced since the last prompt sent to the thread, not only its final message, so a status summary followed by turns that only react to background or subagent notices is still delivered. Thinking, tool arguments and tool results are excluded. When the text is too large the tail is kept and `message_truncated` is true. This works for `claudef` and `pif` transcripts.
+**Message.** A `working` event has no message. An `awaiting` or `done` event, a wake and `show` carry all assistant text the agent produced since the last prompt sent to the thread, not only its final message, so a status summary followed by turns that only react to background or subagent notices is still delivered. Thinking, tool arguments and tool results are excluded. Past 64 KiB the tail is kept behind a `[... N earlier bytes cut ...]` marker and `message_truncated` is true. Task notifications, system reminders and tool results are not prompts, so they do not reset the text. This works for `claudef` and `pif` transcripts.
 
 **Wakes** (D20, D29, B15). A bot waits by `subscribe`, never by polling:
 
