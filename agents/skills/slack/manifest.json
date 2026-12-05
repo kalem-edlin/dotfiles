@@ -4,8 +4,8 @@
     "minor_version": 1
   },
   "display_information": {
-    "name": "Dotfiles Slack",
-    "description": "Personal user-token app for the dotfiles slack skill: read, search, DM, post, thread replies, reactions and edits as me."
+    "name": "Kalem Slack",
+    "description": "Personal user-token app for the Kalem's dotfiles slack skill: read, search, DM, post, thread replies, reactions, file uploads and edits as me."
   },
   "oauth_config": {
     "scopes": {
@@ -23,7 +23,8 @@
         "im:history",
         "mpim:history",
         "search:read",
-        "files:read"
+        "files:read",
+        "files:write"
       ]
     }
   },

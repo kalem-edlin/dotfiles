@@ -25,6 +25,7 @@ usage:
 <user>     @handle, display name, full name, email, or U... ID
 <channel>  #name or C.../G.../D... ID (read: #name is a channel, anything else a DM)
 <text>     Slack mrkdwn; "-" reads it from stdin
+--file P   attach file P (repeatable) to dm, post, reply or edit
 --dry-run  resolve names, print what would be sent, send nothing
 --broadcast  also show the thread reply in the channel
 Sends print the new message's permalink, which reply and react accept.
@@ -43,12 +44,15 @@ fi
 dry_run=0
 broadcast=0
 count=20
+attach=()
 args=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) dry_run=1 ;;
     --broadcast) broadcast=1 ;;
     -n) [[ ${2:-} =~ ^[0-9]+$ ]] || die "-n needs a number"; count=$2; shift ;;
+    --file) [ -n "${2:-}" ] && [ -f "$2" ] && [ -r "$2" ] || die "--file needs a readable file"
+      attach+=("$2"); shift ;;
     -h|--help) usage; exit 0 ;;
     *) args+=("$1") ;;
   esac
@@ -189,9 +193,53 @@ render() {
     + (if (.reply_count // 0) > 0 then " [" + (.reply_count | tostring) + " replies]" else "" end)' <<<"$msgs"
 }
 
-# send CHANNEL TEXT [THREAD_TS]: posts and prints the permalink.
+# upload: uploads every --file and prints the files JSON array
+# ([{"id","title"}]) that files.completeUploadExternal takes.
+upload() {
+  local f name len out url id list='[]'
+  for f in "${attach[@]}"; do
+    name=$(basename "$f")
+    len=$(wc -c <"$f" | tr -d ' ')
+    out=$(api files.getUploadURLExternal "filename=$name" "length=$len") || exit 1
+    url=$(jq -r .upload_url <<<"$out")
+    id=$(jq -r .file_id <<<"$out")
+    curl -sS --fail --max-time 120 \
+      -K <(printf 'header = "Authorization: Bearer %s"\n' "$SLACK_USER_TOKEN") \
+      -H 'Content-Type: application/octet-stream' --data-binary "@$f" "$url" >/dev/null ||
+      die "upload of $f failed"
+    list=$(jq -c --arg id "$id" --arg t "$name" '. + [{id: $id, title: $t}]' <<<"$list")
+  done
+  printf '%s' "$list"
+}
+
+# send CHANNEL TEXT [THREAD_TS]: posts (with any --file attached) and prints
+# the permalink.
 send() {
-  local params=("channel=$1" "text=$2") out ch ts link
+  local params=("channel=$1" "text=$2") out ch ts link files fid
+  if [ ${#attach[@]} -gt 0 ]; then
+    if [ "$dry_run" = 1 ]; then
+      echo "dry run: upload ${attach[*]}, share in $1${3:+ thread $3} with comment:"; printf '%s\n' "$2"
+      return
+    fi
+    files=$(upload) || exit 1
+    params=("files=$files" "channel_id=$1" "initial_comment=$2")
+    if [ -n "${3:-}" ]; then params+=("thread_ts=$3"); fi
+    out=$(api files.completeUploadExternal "${params[@]}") || exit 1
+    fid=$(jq -r '.files[0].id' <<<"$out")
+    # The share (and so the message ts) shows up on the file shortly after.
+    for _ in 1 2 3; do
+      sleep 1
+      ts=$(call files.info "file=$fid" | jq -r --arg c "$1" \
+        '[.file.shares // {} | .public, .private | objects | .[$c] // empty | .[].ts] | first // empty')
+      [ -z "$ts" ] || break
+    done
+    if [ -n "$ts" ] && link=$(api chat.getPermalink "channel=$1" "message_ts=$ts"); then
+      jq -r .permalink <<<"$link"
+    else
+      echo "sent; file: $(jq -r '.files[0].permalink' <<<"$out")"
+    fi
+    return
+  fi
   if [ -n "${3:-}" ]; then params+=("thread_ts=$3"); fi
   if [ "$broadcast" = 1 ]; then params+=("reply_broadcast=true"); fi
   if [ "$dry_run" = 1 ]; then
@@ -253,8 +301,14 @@ case "$cmd" in
     [ $# -eq 2 ] || { usage >&2; exit 2; }
     target "$1"
     text=$(read_text "$2") || exit 1
-    if [ "$dry_run" = 1 ]; then echo "dry run: chat.update channel=$channel ts=$ts"; exit 0; fi
-    api chat.update "channel=$channel" "ts=$ts" "text=$text" >/dev/null
+    if [ "$dry_run" = 1 ]; then echo "dry run: chat.update channel=$channel ts=$ts ${attach[*]+files: ${attach[*]}}"; exit 0; fi
+    params=("channel=$channel" "ts=$ts" "text=$text")
+    if [ ${#attach[@]} -gt 0 ]; then
+      files=$(upload) || exit 1
+      out=$(api files.completeUploadExternal "files=$files") || exit 1
+      params+=("file_ids=$(jq -c '[.[].id]' <<<"$files")")
+    fi
+    api chat.update "${params[@]}" >/dev/null
     echo "edited $1"
     ;;
   delete)
