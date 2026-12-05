@@ -22,7 +22,7 @@ URL, the secret or the message. No retry: a missed wake is recovered from
 the journal with `rw threads watch`.
 
 Body (Content-Type: application/json):
-  thread_id, status, message (cut to 2000 characters), message_truncated,
+  thread_id, status, message (all assistant text since the last prompt; the tail if cut at 64 Ki characters), message_truncated,
   caller_tag (the thread's), tag (the registration's), subscription_id,
   event_id, sequence, root, host, occurred_at
   cursor (peer topology only: the opaque cursor of the matched event)
@@ -41,7 +41,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 
-MESSAGE_CAP = 2000
+MESSAGE_CAP = 64 * 1024
 LOG_CAP = 256 * 1024
 SCHEMES = ("https://", "http://")
 DEFAULT_TIMEOUT = 5.0
@@ -151,7 +151,7 @@ def body_of(ev, sub):
     msg = ev.get("message")
     cut = False
     if isinstance(msg, str) and len(msg) > MESSAGE_CAP:
-        msg, cut = msg[:MESSAGE_CAP], True
+        msg, cut = msg[-MESSAGE_CAP:], True
     tag = sub.get("tag")
     body = {
         "thread_id": ev.get("thread_id"),

@@ -294,6 +294,18 @@ def cap_message(text):
     return raw[:MSG_CAP].decode("utf-8", "ignore"), True
 
 
+def cap_message_tail(text):
+    """-> (text or None, truncated). Like cap_message but keeps the TAIL: when
+    over 64 KiB the head is cut and a short marker says how much."""
+    if not isinstance(text, str):
+        return None, False
+    raw = clean_text(text).encode("utf-8", "replace")
+    if len(raw) <= MSG_CAP:
+        return raw.decode("utf-8", "replace"), False
+    tail = raw[-(MSG_CAP - 64):].decode("utf-8", "ignore")
+    return "[... %d earlier bytes cut ...]\n%s" % (len(raw) - len(tail.encode("utf-8")), tail), True
+
+
 _CK_TABLE = []
 for _i in range(256):
     _c = _i << 24
@@ -1332,58 +1344,79 @@ def _text_blocks(content, kinds=("text",)):
     return ""
 
 
+_INJECTED_TAGS = ("<task-notification", "<system-reminder", "<local-command", "<command-name>",
+                  "<command-message>", "<artifact-cont")
+
+
+def _claude_is_prompt(r):
+    """A real user prompt: not a tool result, an isMeta/compact-summary record,
+    or injected text (task notification, system reminder, local-command output)."""
+    if r.get("isMeta") is True or r.get("isCompactSummary") is True or r.get("isVisibleInTranscriptOnly") is True:
+        return False
+    msg = r.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else msg
+    text = _text_blocks(content)
+    if not text.strip():
+        return False  # tool results only, or empty
+    origin = r.get("origin")
+    if isinstance(origin, dict):
+        return origin.get("kind") == "human"
+    if r.get("promptSource") == "system":
+        return False
+    return not text.lstrip().startswith(_INJECTED_TAGS)
+
+
 def _claude_scan(recs):
     """-> (boundary_found, text or None, timestamp or None). Main chain only
-    (isSidechain != true); a user prompt is a user record whose content is a
-    string or has text blocks, not only tool results."""
+    (isSidechain != true). The boundary is the last real prompt; the text is
+    ALL assistant text after it, in order, a blank line between records."""
     recs = [r for r in recs if r.get("isSidechain") is not True and r.get("type") in ("user", "assistant")]
     boundary = -1
     for i, r in enumerate(recs):
-        if r["type"] != "user" or r.get("isMeta") is True:
-            continue
-        msg = r.get("message")
-        content = msg.get("content") if isinstance(msg, dict) else msg
-        if isinstance(content, str) or (
-            isinstance(content, list)
-            and any(isinstance(b, dict) and b.get("type") == "text" for b in content)
-        ):
+        if r["type"] == "user" and _claude_is_prompt(r):
             boundary = i
-    text = ts = None
+    parts, ts = [], None
     for r in recs[boundary + 1:]:
         if r["type"] != "assistant":
             continue
         msg = r.get("message")
+        if isinstance(msg, dict) and msg.get("model") == "<synthetic>":
+            continue
         t = _text_blocks(msg.get("content") if isinstance(msg, dict) else None)
         if t.strip():
-            text, ts = t, parse_iso(r.get("timestamp"))
-    return boundary >= 0, text, ts
+            parts.append(t.strip())
+            ts = parse_iso(r.get("timestamp"))
+    return boundary >= 0, ("\n\n".join(parts) if parts else None), ts
 
 
 def _pi_scan(recs):
     """pi session JSONL. P1 approximation of the active branch: entries in
-    file order (pi's tree/branch structure is not resolved)."""
+    file order (pi's tree/branch structure is not resolved). The boundary is
+    the last `message` entry with role user; injected notices (custom_message
+    delegate/shell/subagent-result entries) are other entry types, so they are
+    never prompts. Text is ALL assistant text after the boundary."""
     msgs = [r for r in recs if r.get("type") == "message" and isinstance(r.get("message"), dict)]
     boundary = -1
     for i, r in enumerate(msgs):
         if r["message"].get("role") == "user":
             boundary = i
-    text = ts = None
+    parts, ts = [], None
     for r in msgs[boundary + 1:]:
         m = r["message"]
         if m.get("role") != "assistant":
             continue
         t = _text_blocks(m.get("content"))
         if t.strip():
-            text = t
+            parts.append(t.strip())
             raw = r.get("timestamp", m.get("timestamp"))
             ts = parse_iso(raw) if isinstance(raw, str) else (
                 raw / 1000.0 if isinstance(raw, (int, float)) and not isinstance(raw, bool) else None
             )
-    return boundary >= 0, text, ts
+    return boundary >= 0, ("\n\n".join(parts) if parts else None), ts
 
 
 def turn_text(provider, path):
-    """Latest user-visible assistant text after the last user prompt.
+    """All user-visible assistant text since the last real user prompt.
     -> (text or None, timestamp or None), or None when unreadable. Reads a
     256 KiB tail, then the whole file when no prompt boundary is in it."""
     scan = _claude_scan if provider == "claude" else _pi_scan
@@ -1432,7 +1465,7 @@ def compose_show(env, thread, event, observed=None):
             use_tx = event is None or (ts is not None and ev_t is not None and ts > ev_t)
         if use_tx:
             source = "transcript"
-            message, truncated = cap_message(text)
+            message, truncated = cap_message_tail(text)
         elif status in ("awaiting", "done"):
             message, truncated = ev_msg, ev_trunc
     elif status in ("awaiting", "done"):
@@ -1546,7 +1579,7 @@ def show_unreachable(env, tid, as_json):
         tx = turn_text(c["provider"], c["transcript_path"])
         if tx is None:
             continue
-        message, truncated = cap_message(tx[0])
+        message, truncated = cap_message_tail(tx[0])
         print_show({
             "thread_id": tid, "status": None, "message": message,
             "message_truncated": truncated, "source": "transcript",
@@ -1587,6 +1620,18 @@ def awaiting_marker(text):
 _TERMINAL_TASK = {"completed", "failed", "killed", "cancelled", "canceled", "stopped", "done"}
 
 
+def turn_message(provider, path, last):
+    """The message of an awaiting/done event: all assistant text since the last
+    prompt (turn_text); the single `last` message when the transcript is
+    unreadable or empty. `last` is appended when the transcript lags behind it."""
+    tx = turn_text(provider, path) if path else None
+    text = tx[0] if tx else None
+    if not text:
+        return last
+    last = last.strip() if isinstance(last, str) else ""
+    return text + "\n\n" + last if last and last not in text else text
+
+
 def normalize_claude(env, rec, ts):
     """Raw Claude hook record -> normalized event dict, or None (I7)."""
     hook = rec.get("hook")
@@ -1604,9 +1649,8 @@ def normalize_claude(env, rec, ts):
     }
 
     def awaiting_from_transcript():
-        tx = turn_text("claude", tpath) if tpath else None
         ev["status"] = "awaiting"
-        ev["message"] = tx[0] if tx else None
+        ev["message"] = turn_message("claude", tpath, None)
         return ev
 
     if event == "SessionStart":
@@ -1642,11 +1686,11 @@ def normalize_claude(env, rec, ts):
                 if isinstance(t, dict) and str(t.get("status") or "").lower() not in _TERMINAL_TASK:
                     inflight += 1
         if awaiting_marker(last):
-            ev["status"], ev["message"] = "awaiting", last
+            ev["status"], ev["message"] = "awaiting", turn_message("claude", tpath, last)
         elif isinstance(tasks, list) and inflight > 0:
             ev["status"] = "working"
         else:
-            ev["status"], ev["message"] = "done", last
+            ev["status"], ev["message"] = "done", turn_message("claude", tpath, last)
         return ev
     return None
 
@@ -1669,8 +1713,8 @@ def normalize_pi(env, rec, ts):
     if st not in STATUSES:
         return None
     ev["status"] = st
-    if st != "working" and isinstance(rec.get("message"), str):
-        ev["message"] = rec["message"]
+    if st != "working":
+        ev["message"] = turn_message("pi", sf, rec["message"] if isinstance(rec.get("message"), str) else None)
     return ev
 
 
@@ -1680,7 +1724,7 @@ def finalize_event(ev):
         if ev["status"] == "working":
             ev["message"], ev["message_truncated"] = None, False
         else:
-            ev["message"], ev["message_truncated"] = cap_message(ev.get("message"))
+            ev["message"], ev["message_truncated"] = cap_message_tail(ev.get("message"))
     ev["event_id"] = str(uuid.uuid4())
     return ev
 
