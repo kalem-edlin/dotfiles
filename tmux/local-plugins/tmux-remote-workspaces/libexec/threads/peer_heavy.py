@@ -364,8 +364,8 @@ def holder_aliases(env, cp):
 
 
 def live_tree_hash(env, root_rel, expect_fp):
-    """sha256 of the working tree's files (path, type, mode, hash or link
-    target), or None when the tree no longer fingerprints as `expect_fp`
+    """The root's folder hash (peer_light.tree_hash, the same hash its file
+    map carries), or None when the tree no longer fingerprints as `expect_fp`
     (it changed since the generation was captured)."""
     root_abs = os.path.join(os.path.realpath(env.home), root_rel)
     try:
@@ -376,10 +376,14 @@ def live_tree_hash(env, root_rel, expect_fp):
         return None
     if expect_fp and ut.fp != expect_fp:
         return None
-    files = [[e["path"], e["type"], e["mode"], e.get("sha256", e.get("target"))]
-             for e in sorted(ut.view.entries, key=lambda e: os.fsencode(e["path"]))]
-    return hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":"),
-                                     ensure_ascii=True).encode("ascii")).hexdigest()
+    # One folder hash everywhere (F1): the same scan and roll-up the file map
+    # uses, so a checkpoint and a map of the same tree carry the same hash.
+    pl = light_module()
+    try:
+        entries, _cache, _n = pl.scan_root(env, root_abs, {})
+    except OSError:
+        return None
+    return pl.tree_hash(entries)
 
 
 def light_map(env, root_id):
