@@ -848,6 +848,7 @@ def heavy_pass(env, only=None, pull=True):
     st = rt.Store(env)
     summary = {"threads": {}, "roots": {}, "fanout": {}, "pull": {}, "unreachable": False}
     with heavy_lock(env):
+        recover_lost(env, locked=True)  # B23: before anything is captured or pushed
         owned = {}
         for t in owned_threads(env, st):
             if only is not None and t["thread_id"] not in only:
@@ -964,17 +965,32 @@ def cmd_roots_add(env, args):
     return 0
 
 
-def recovery_records(env, root_id):
-    """Recovery records naming this root (B23 is a later unit: none exist
-    until it writes peer/recovery/<recovery_id>/record.json)."""
+def recovery_records(env, root_id=None, thread_id=None):
+    """B23 records (peer/recovery/<recovery_id>.json) naming this root or thread."""
     base = os.path.join(env.authority_dir(), "recovery")
     out = []
     with contextlib.suppress(OSError):
         for n in sorted(os.listdir(base)):
-            rec = rt.read_json(os.path.join(base, n, "record.json"))
-            if isinstance(rec, dict) and rec.get("root_id") == root_id:
-                out.append({"recovery_id": rec.get("recovery_id") or n, "created_at": rec.get("created_at")})
+            rec = rt.read_json(os.path.join(base, n)) if n.endswith(".json") else None
+            if isinstance(rec, dict) and ((root_id and rec.get("root_id") == root_id)
+                                          or (thread_id and rec.get("thread_id") == thread_id)):
+                pres = rec.get("preserved") or {}
+                out.append({"recovery_id": rec.get("recovery_id") or n[:-5], "created_at": rec.get("created_at"),
+                            "side": rec.get("side"), "ref": pres.get("ref"), "path": pres.get("path"),
+                            "differing": (rec.get("fingerprints") or {}).get("differing")})
     return out
+
+
+def recover_lost(env, locked=False):
+    """B23 loser side (peer_take.recover_lost); never raises."""
+    m = sys.modules.get("peer_take")
+    fn = getattr(m, "recover_lost", None)
+    if callable(fn):
+        try:
+            return fn(env, locked=locked)
+        except Exception as e:  # noqa: BLE001
+            _log(env, "recover_lost: %s" % e)
+    return []
 
 
 def roots_view(env):

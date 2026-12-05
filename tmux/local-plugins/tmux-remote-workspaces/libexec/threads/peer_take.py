@@ -22,8 +22,8 @@ default: itself); the destination does the work:
 
 Materialization never overwrites differing content: an existing destination
 root must fingerprint as a generation or checkpoint this host already knows,
-otherwise `preserve_before_materialize` (the B23 seam, which currently
-refuses) decides. The tree is reconstructed in a sibling staging directory,
+otherwise `preserve_before_materialize` (B23) preserves it first: the
+recovery ref of a git root, else a sibling copy. The tree is reconstructed in a sibling staging directory,
 verified against the generation's content fingerprint, and only then moved
 into place.
 
@@ -156,16 +156,162 @@ def spawn_provider(env, thread, root_abs, resume_cmd):
 # ---------------------------------------------------------------------------
 
 
+def recovery_dir(env):
+    return os.path.join(env.authority_dir(), "recovery")
+
+
+_RESTORE_REFS = {}  # root_abs -> [(bundle, ref)], re-created in the new repository after a swap
+
+
+def _git_recovery_ref(env, root_abs, key, recovery_id, bundle=None):
+    """Commit the working tree (tracked, staged and untracked files that git
+    does not ignore) from a temporary index and point
+    refs/rw-recovery/<key>/<recovery_id> at it. The real index and HEAD are
+    untouched. -> {"mode": "git-ref", "ref", "commit"} or None on any git failure."""
+    ref = "refs/rw-recovery/%s/%s" % (key, recovery_id)
+    tmp = tempfile.mkdtemp(prefix="rw-recovery-idx-", dir=env.state)
+    e = msrc._genv(False)
+    e.update(GIT_INDEX_FILE=os.path.join(tmp, "index"), GIT_AUTHOR_NAME="rw recovery",
+             GIT_AUTHOR_EMAIL="rw-recovery@localhost", GIT_COMMITTER_NAME="rw recovery",
+             GIT_COMMITTER_EMAIL="rw-recovery@localhost")
+
+    def g(*args):
+        p = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                            "-c", "commit.gpgsign=false"] + list(args), cwd=root_abs, env=e,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
+        if p.returncode != 0:
+            raise OSError(p.stderr.decode("utf-8", "replace").strip()[:200])
+        return p.stdout.decode("utf-8", "replace").strip()
+    try:
+        g("add", "-A")
+        tree = g("write-tree")
+        parents = []
+        with contextlib.suppress(OSError):
+            parents = ["-p", g("rev-parse", "-q", "--verify", "HEAD")]
+        commit = g("commit-tree", tree, *parents, "-m", "rw recovery %s" % recovery_id)
+        g("update-ref", ref, commit)
+        out = {"mode": "git-ref", "ref": ref, "commit": commit}
+        if bundle:
+            g("bundle", "create", bundle, ref)
+            out["bundle"] = bundle
+        return out
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def preserve_content(env, root_abs, key, recovery_id, winner):
+    """Preserve what is at `root_abs` without changing it: for a git root the
+    recovery ref, otherwise (or when git fails) a copy at the sibling
+    `<root>.rw-recovery-<recovery_id>`. -> the "preserved" part of a record."""
+    if os.path.isdir(root_abs) and not os.path.islink(root_abs) and os.path.lexists(os.path.join(root_abs, ".git")):
+        bundle = None
+        if winner:  # the take replaces .git: keep a bundle to re-create the ref afterwards
+            os.makedirs(recovery_dir(env), mode=0o700, exist_ok=True)
+            bundle = os.path.join(recovery_dir(env), "%s.bundle" % recovery_id)
+        got = _git_recovery_ref(env, root_abs, key, recovery_id, bundle)
+        if got:
+            if bundle:
+                _RESTORE_REFS.setdefault(root_abs, []).append((bundle, got["ref"]))
+            return got
+    sibling = "%s.rw-recovery-%s" % (root_abs, recovery_id)
+    errors = 0
+    with _user_umask():
+        if os.path.islink(root_abs):
+            os.symlink(os.readlink(root_abs), sibling)
+        elif os.path.isdir(root_abs):
+            try:
+                shutil.copytree(root_abs, sibling, symlinks=True)
+            except shutil.Error as e:  # copied what could be copied (sockets, unreadable files)
+                errors = len(e.args[0]) if e.args and isinstance(e.args[0], list) else 1
+        else:
+            shutil.copy2(root_abs, sibling)
+    out = {"mode": "sibling", "path": sibling}
+    if errors:
+        out["copy_errors"] = errors
+    return out
+
+
+def restore_recovery_refs(env, root_abs):
+    """After a take replaced the root's repository: put the recovery refs back
+    from their bundles. Best effort; the bundle stays either way."""
+    for bundle, ref in _RESTORE_REFS.pop(root_abs, []):
+        try:
+            subprocess.run(["git", "fetch", "-q", bundle, "%s:%s" % (ref, ref)], cwd=root_abs, env=msrc._genv(False),
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def write_recovery_record(env, rec):
+    os.makedirs(recovery_dir(env), mode=0o700, exist_ok=True)
+    rt.write_json_atomic(os.path.join(recovery_dir(env), "%s.json" % rec["recovery_id"]), rec)
+
+
+def newest_checkpoint_of(st, key):
+    with st.lock():
+        return ph.latest_checkpoint(st, key) if key else None
+
+
 def preserve_before_materialize(env, root_rel, reason):
-    """B23 SEAM. Called when a take would materialize into an existing root
-    whose content matches no checkpoint or generation this host knows. The
-    recovery unit replaces the body: preserve the content (a recovery
-    generation, and for a git root a recovery ref; for a plain root a sibling
-    directory) and RETURN, after which the take proceeds. Until then it
-    refuses, so nothing at the destination is ever overwritten."""
-    raise TakeRefused(
-        "refusing to materialize %s: %s. Preserving differing content needs the recovery unit "
-        "(B23), which is not built; move or remove the directory and take again" % (root_rel, reason), 1)
+    """B23 (winner side). Called when a take would materialize into an existing
+    root whose content matches no checkpoint or generation this host knows:
+    preserve it, then RETURN so the take proceeds. A git root gets the ref
+    refs/rw-recovery/<thread_id|root-<id>>/<recovery_id> (and a bundle that
+    puts the ref back after the take swaps the repository); anything else is
+    copied to the sibling <root>.rw-recovery-<recovery_id>. The record
+    peer/recovery/<recovery_id>.json names the claims, the base checkpoint and
+    the fingerprints. Nothing here deletes the content or any record."""
+    st = rt.Store(env)
+    root_abs = os.path.join(os.path.realpath(env.home), root_rel)
+    with st.lock():
+        claim = next((c for c in ps.list_claims(st) if c.get("root") == root_rel), None)
+        t = st.load_thread(claim["thread_id"]) if claim and claim.get("thread_id") else None
+    rid = claim["root_id"] if claim else None
+    key = ph.key_of(t["thread_id"] if t else None, rid) if rid else "root-0"
+    cp = newest_checkpoint_of(st, key if rid else None)
+    live = live_prints(env, root_rel, None)
+    recovery_id = rt.new_generation_id(rt.now_ts())
+    try:
+        preserved = preserve_content(env, root_abs, key, recovery_id, winner=True)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise TakeRefused("refusing to materialize %s: %s, and it could not be preserved (%s)" % (root_rel, reason, e), 1)
+    write_recovery_record(env, {
+        "recovery_id": recovery_id, "side": "winner", "reason": reason, "created_at": rt.iso(rt.now_ts()),
+        "thread_id": t["thread_id"] if t else None, "root_id": rid, "root": root_rel,
+        "root_kind": ps.root_kind(env, root_rel),
+        "claims": {"thread": ({k: t.get(k) for k in ("control_epoch", "owner_host_id")} if t else None),
+                   "root": ({k: claim.get(k) for k in ("root_epoch", "owner_host_id", "thread_id")} if claim else None)},
+        "base_checkpoint": cp["checkpoint_id"] if cp else None,
+        "fingerprints": {"live": live, "base": _prints_of(cp), "differing": sorted(k for k in live if live[k])},
+        "preserved": preserved, "transcript_copy": None})
+    sys.stderr.write("preserved the differing content of %s as recovery %s (%s)\n" % (
+        root_rel, recovery_id, preserved.get("ref") or preserved.get("path")))
+
+
+def _prints_of(cp):
+    if not cp:
+        return None
+    return {"tree_hash": cp["tree_hash"], "source_fingerprint": cp["source_fingerprint"],
+            "transcript_fingerprint": cp.get("transcript_fingerprint")}
+
+
+def live_prints(env, root_rel, thread):
+    """The live root's tree hash and source fingerprint, and the transcript
+    file hash of this host's binding. Absent or unreadable parts are None."""
+    root_abs = os.path.join(os.path.realpath(env.home), root_rel)
+    out = {"tree_hash": None, "source_fingerprint": None, "transcript_fingerprint": None}
+    if os.path.isdir(root_abs) and not os.path.islink(root_abs):
+        out["tree_hash"] = ph.live_tree_hash(env, root_rel, None)
+        with contextlib.suppress(msrc.Mutated, msrc.BuildError, OSError):
+            out["source_fingerprint"] = msrc.fingerprint_live(env, root_abs, mr.resolve_rules(env, root_abs))
+    if thread:
+        _b, path = mc.pick_binding(env, thread)
+        if path:
+            with contextlib.suppress(OSError):
+                out["transcript_fingerprint"] = ms.sha256_file(path)
+    return out
 
 
 def known_fingerprints(env, st, rid):
@@ -209,6 +355,14 @@ def check_destination(env, st, rid, rel):
     return preserve_before_materialize(env, rel, "its content matches no known checkpoint")
 
 
+def check_destination_once(env, st, p, rid, rel):
+    """check_destination, once per take (a clean take that falls back to the
+    forced path must not preserve the same content twice)."""
+    if not p.get("_dest_checked"):
+        check_destination(env, st, rid, rel)
+        p["_dest_checked"] = True
+
+
 def destination_keep(env, rel):
     """Mirror-ignored paths present in an existing destination root: kept."""
     root_abs = os.path.join(os.path.realpath(env.home), rel)
@@ -219,6 +373,122 @@ def destination_keep(env, rel):
     except (OSError, ValueError):
         return []
     return sorted(set(sc.excluded_present))
+
+
+# ---------------------------------------------------------------------------
+# B23, loser side: a claim this host held was lost
+# ---------------------------------------------------------------------------
+
+
+def pending_dir(env):
+    return os.path.join(recovery_dir(env), "pending")
+
+
+def _pending(env):
+    out = []
+    with contextlib.suppress(OSError):
+        for n in sorted(os.listdir(pending_dir(env))):
+            p = os.path.join(pending_dir(env), n)
+            doc = rt.read_json(p)
+            if n.endswith(".json") and isinstance(doc, dict):
+                out.append((p, doc))
+    return out
+
+
+def _base_checkpoint(cps, kind, lost, winner_id):
+    """The newest checkpoint made under the lost claim that the winner holds
+    (the one it took from); else the newest made under it."""
+    field, ck = ("control_epoch", "thread_claim") if kind == "thread" else ("root_epoch", "root_claim")
+    hit = [c for c in cps if isinstance(c.get(ck), dict) and c[ck].get("owner_host_id") == lost.get("owner_host_id")
+           and c[ck].get(field) == lost.get(field)]
+    held = [c for c in hit if winner_id in (c.get("holders") or [])]
+    return (held or hit or [None])[-1]
+
+
+def _already_recorded(env, rid, live):
+    with contextlib.suppress(OSError):
+        for n in os.listdir(recovery_dir(env)):
+            rec = rt.read_json(os.path.join(recovery_dir(env), n)) if n.endswith(".json") else None
+            if isinstance(rec, dict) and rec.get("root_id") == rid and rec.get("side") == "loser" \
+                    and (rec.get("fingerprints") or {}).get("live") == live:
+                return True
+    return False
+
+
+def recover_one(env, st, doc, with_thread_ids):
+    """One lost claim. -> a recovery ID, or None when nothing unique remains
+    (or the marker is covered by another)."""
+    kind, ident, lost, winner = doc.get("kind"), doc.get("id"), doc.get("lost") or {}, doc.get("winner") or {}
+    with st.lock():
+        if kind == "thread":
+            t = st.load_thread(ident)
+            rid = t.get("root_id") if t else None
+            rel = t.get("root") if t else None
+        else:
+            t = st.load_thread(lost["thread_id"]) if lost.get("thread_id") else None
+            if lost.get("thread_id") in with_thread_ids:
+                return None  # the thread's own marker covers it
+            claim = ps.read_claim(st, ident)
+            rid, rel = ident, (claim or {}).get("root")
+    if not rid or not rel:
+        return None
+    tid = t["thread_id"] if t else None
+    key = ph.key_of(tid, rid)
+    if tid:
+        stop_provider(env, st, tid)  # a provider this host started; the local object is never replicated
+    with st.lock():
+        cps = ph.list_checkpoints(st, key)
+    base = _base_checkpoint(cps, kind, lost, winner.get("owner_host_id"))
+    live = live_prints(env, rel, t)
+    want = _prints_of(base) or {}
+    differing = [k for k in ("tree_hash", "source_fingerprint", "transcript_fingerprint")
+                 if live[k] and live[k] != want.get(k)]
+    if not differing or _already_recorded(env, rid, live):
+        return None
+    root_abs = os.path.join(os.path.realpath(env.home), rel)
+    recovery_id = rt.new_generation_id(rt.now_ts())
+    preserved = preserve_content(env, root_abs, key, recovery_id, winner=False) if os.path.lexists(root_abs) else None
+    copy = None
+    if tid:
+        _b, path = mc.pick_binding(env, t)
+        if path:
+            d = os.path.join(recovery_dir(env), recovery_id)
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            copy = os.path.join(d, "session.jsonl")
+            shutil.copyfile(path, copy)
+    write_recovery_record(env, {
+        "recovery_id": recovery_id, "side": "loser", "reason": "claim lost", "created_at": rt.iso(rt.now_ts()),
+        "thread_id": tid, "root_id": rid, "root": rel, "root_kind": ps.root_kind(env, rel),
+        "claims": {"lost": lost, "winner": winner}, "base_checkpoint": base["checkpoint_id"] if base else None,
+        "fingerprints": {"live": live, "base": _prints_of(base), "differing": differing},
+        "preserved": preserved, "transcript_copy": copy})
+    return recovery_id
+
+
+def recover_lost(env, locked=False):
+    """B23, loser side: handle every lost-claim marker that peer_store.log_lost
+    left (peer/recovery/pending/). Stops the stale provider, compares the live
+    root and transcript with the base checkpoint, preserves any difference and
+    writes the record. A marker is removed once handled (it is bookkeeping, not
+    recovery data); a failure leaves it for the next pass. -> [recovery ids]."""
+    pend = _pending(env)
+    if not pend:
+        return []
+    st = rt.Store(env)
+    tids = {d.get("id") for _p, d in pend if d.get("kind") == "thread"}
+    made = []
+    with (contextlib.nullcontext() if locked else ph.heavy_lock(env)):
+        for path, doc in pend:
+            try:
+                rid = recover_one(env, st, doc, tids)
+            except Exception as e:  # noqa: BLE001 -- retried at the next pass
+                ph._log(env, "recovery %s: %s" % (doc.get("id"), e))
+                continue
+            if rid:
+                made.append(rid)
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+    return made
 
 
 # ---------------------------------------------------------------------------
@@ -312,6 +582,8 @@ def commit_tree(env, staged):
     root_abs = os.path.join(os.path.realpath(env.home), staged.rel)
     with _user_umask():
         try:
+            if os.path.lexists(root_abs) and (os.path.islink(root_abs) or not os.path.isdir(root_abs)):
+                os.unlink(root_abs)  # not a directory: B23 preserved a copy before the take got here
             if not os.path.lexists(root_abs):
                 os.rename(staged.tree_dir, root_abs)
             else:
@@ -319,6 +591,7 @@ def commit_tree(env, staged):
                 _merge_move(staged.tree_dir, root_abs)
         finally:
             staged.discard()
+    restore_recovery_refs(env, root_abs)
     return root_abs
 
 
@@ -574,11 +847,11 @@ def take_here(env, p):
     if owner_id == me_id and not p["force"]:
         _jprint({"result": "already_owner", "owner": me, "thread_id": t["thread_id"] if t else None, "root": rel})
         return 0
-    check_destination(env, st, rid, rel)  # refuse before anything moves
     if owner_id == me_id:  # --force on the owner: re-materialize the newest held checkpoint
         cp = select_checkpoint(env, st, key)
         if cp is None:
             raise TakeError("no complete checkpoint is held here")
+        check_destination_once(env, st, p, rid, rel)
         return finish(env, st, t, claim, cp, "rematerialize", claims=False)
     owner = pcfg.by_id(owner_id)
     if owner is not None and owner["role"] == "peer":
@@ -644,6 +917,10 @@ def clean_take(env, st, p, t, rid, key, owner):
     problems = ph.verify_payloads(env, cp)
     if problems:
         raise TakeError("the checkpoint does not verify here: %s" % "; ".join(problems[:3]))
+    # The owner answered and released: this take will materialize. (Preserving
+    # earlier would also preserve for an unreachable owner, whose forced take
+    # may only print its report.)
+    check_destination_once(env, st, p, rid, cp["root"])
     return finish(env, st, t2, claim, cp, "clean", claims=False)
 
 
@@ -666,6 +943,7 @@ def forced_take(env, st, p, t, claim, rid, rel, key, owner):
     if report["last_status"] == "working" and not p["when_now"]:
         _jprint({"result": "pending", "reason": "working"})
         return EX_PENDING
+    check_destination_once(env, st, p, rid, rel)  # only a take that will materialize preserves anything
     return finish(env, st, t, claim, cp, "forced", claims=True)
 
 

@@ -1459,6 +1459,8 @@ def print_show(obj, as_json):
         obj["thread_id"], obj["status"], obj["source"], "fresh" if obj["fresh"] else "stale"))
     if obj.get("served_by"):
         sys.stdout.write("served_by: %s%s\n" % (obj["served_by"], " (observer)" if obj.get("observer") else ""))
+    for r in obj.get("recovery") or []:
+        sys.stdout.write("recovery: %s (%s) %s\n" % (r["recovery_id"], r.get("side"), r.get("ref") or r.get("path") or "transcript only"))
     if obj["message"] is not None:
         sys.stdout.write("\n" + obj["message"] + ("\n" if not obj["message"].endswith("\n") else ""))
         if obj["message_truncated"]:
@@ -1494,6 +1496,9 @@ def cmd_show(env, args):
         if env.topology == "peer":
             peer_sync.decorate_read(env, shown, thread)  # B12: served_by, fresh
             peer_light.decorate_show(env, shown, thread, event)  # B18: age_seconds
+            rec = peer_heavy.recovery_records(env, root_id=thread.get("root_id"), thread_id=tid)  # B23
+            if rec:
+                shown["recovery"] = rec
         if local:
             sys.stdout.write(jdump({"show": shown, "thread": thread, "event": event}) + "\n")
         else:
