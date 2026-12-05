@@ -109,6 +109,7 @@ import peer_watch  # noqa: E402
 import peer_sync  # noqa: E402
 import peer_cli  # noqa: E402
 import peer_start  # noqa: E402
+import peer_light  # noqa: E402
 
 
 class _Self:
@@ -165,6 +166,15 @@ def _bind_siblings():
     peer_start.psy = peer_sync
     peer_start.pc = peer_config
     subscriptions.ps = peer_store
+    peer_light.rt = me
+    peer_light.ps = peer_store
+    peer_light.pc = peer_config
+    peer_light.psy = peer_sync
+    peer_light.pw = peer_watch
+    peer_light.pcli = peer_cli
+    peer_light.mr = mirror_rules
+    peer_light.mc = mirror_conv
+    peer_light.register()  # B16-B18: the light record kind and its commands
 
 
 def jdump(obj):
@@ -1387,13 +1397,17 @@ def compose_show(env, thread, event, observed=None):
     ev_msg = event.get("message") if event else None
     ev_trunc = bool(event.get("message_truncated")) if event else False
     tx = None
+    replica = False
     if thread.get("controller") == env.host():
         b = binding_for(thread, env.host())
         if b:
             tx = turn_text(thread.get("provider"), b["transcript_path"])
+    elif env.topology == "peer":
+        tx = peer_light.replica_turn_text(env, thread)  # B17/B18: a thread owned elsewhere
+        replica = tx is not None
     message, truncated, source, fresh = None, False, "journal", False
     if tx is not None:
-        fresh = True  # the controller is this host and its transcript was read
+        fresh = not replica  # the controller is this host and its transcript was read
         text, ts = tx
         use_tx = status not in ("awaiting", "done")
         if not use_tx and text:
@@ -1406,7 +1420,7 @@ def compose_show(env, thread, event, observed=None):
             message, truncated = ev_msg, ev_trunc
     elif status in ("awaiting", "done"):
         message, truncated = ev_msg, ev_trunc
-    return {
+    shown = {
         "thread_id": thread["thread_id"],
         "status": status,
         "message": message,
@@ -1415,6 +1429,9 @@ def compose_show(env, thread, event, observed=None):
         "observed_at": iso(observed if observed is not None else now_ts()),
         "fresh": fresh,
     }
+    if replica and source == "transcript" and tx[1] is not None:
+        shown["message_at"] = iso(tx[1])
+    return shown
 
 
 def print_show(obj, as_json):
@@ -1459,6 +1476,7 @@ def cmd_show(env, args):
         shown = compose_show(env, thread, event)
         if env.topology == "peer":
             peer_sync.decorate_read(env, shown, thread)  # B12: served_by, fresh
+            peer_light.decorate_show(env, shown, thread, event)  # B18: age_seconds
         if local:
             sys.stdout.write(jdump({"show": shown, "thread": thread, "event": event}) + "\n")
         else:
@@ -2564,6 +2582,14 @@ commands:
       Paste a follow-up prompt into the thread's pane on its owner.
   peer-sandbox init --state <dir> --peers <alias>=<host_id>:<role>,... [--self <alias>]
       Write a separate namespace (config.json, rw wrapper) for live peer tests.
+  light-pass [--root <dir>]... [--full] [--due] [--json]   (peer topology)
+      Scan this host's owned roots into file maps and index the transcripts
+      of open owned threads (B16, B17).
+  observer-feed [--cursor <c>] [--have-stdin] [--once]   (peer topology, peers)
+      Stream the observer projection: threads, root claims, events, file
+      maps and raw transcripts; never subscriptions or file contents (B18).
+  observer-follow [--once] [--status [--json]]   (peer topology, observers)
+      Keep one observer-feed open to every peer and store what arrives.
   client [--tmux-server-pid <pid>]
       Internal: the laptop's control-stream client (spool flush, heartbeat,
       feed.json). Non-authority hosts only.
