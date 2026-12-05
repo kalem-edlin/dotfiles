@@ -108,6 +108,8 @@ import peer_store  # noqa: E402
 import peer_watch  # noqa: E402
 import peer_sync  # noqa: E402
 import peer_cli  # noqa: E402
+import peer_heavy  # noqa: E402
+import peer_take  # noqa: E402
 
 
 class _Self:
@@ -160,6 +162,21 @@ def _bind_siblings():
     peer_cli.psy = peer_sync
     peer_cli.pc = peer_config
     subscriptions.ps = peer_store
+    for _m in (peer_heavy, peer_take):  # B19-B22: heavy mirroring, roots, take
+        _m.rt = me
+        _m.ps = peer_store
+        _m.pc = peer_config
+        _m.psy = peer_sync
+        _m.pcli = peer_cli
+        _m.ms = mirror_store
+        _m.mt = mirror_transport
+        _m.mc = mirror_conv
+        _m.msrc = mirror_source
+        _m.mr = mirror_rules
+        _m.ml = mirror_loop
+    peer_take.ph = peer_heavy
+    peer_heavy.register()
+    peer_take.register()
 
 
 def jdump(obj):
@@ -2552,6 +2569,15 @@ commands:
   peer-digest | peer-exchange | peer-sync [--peer <alias>]   (peer topology)
       Anti-entropy: print this peer's digest, answer an exchange, or run
       digest + exchange against every reachable peer.
+  roots [--json] | roots add <dir>        (peer topology)
+      The root registry: owner, latest checkpoint, holders, map age. `add`
+      admits a plain or git folder with no thread (it mirrors to every peer).
+  take <id>|--root <dir> [--to <alias>] [--when now] [--force]   (peer topology)
+      Move a thread (or a thread-less root) to a peer. A reachable owner
+      releases it cleanly; an unreachable one prints the exposure report and
+      exits 2 until --force (a `working` last status also needs --when now).
+  peer-loop [--tmux-server-pid <pid>] [--once] | peer-up   (peer topology)
+      The per-peer daemon: replication, heavy mirroring, checkpoints.
   client [--tmux-server-pid <pid>]
       Internal: the laptop's control-stream client (spool flush, heartbeat,
       feed.json). Non-authority hosts only.
@@ -2626,7 +2652,8 @@ def stop_v2_processes(env):
     """I32: SIGTERM this host's client and mirror loop (their pid files).
     -> the pids signalled."""
     pids = []
-    for path in (os.path.join(env.client_dir(), "pid"), os.path.join(env.mirror_loop_dir(), "pid")):
+    for path in (os.path.join(env.client_dir(), "pid"), os.path.join(env.mirror_loop_dir(), "pid"),
+                 os.path.join(env.p("peer-loop"), "pid")):
         pid = _v2_pid(path)
         if pid is None:
             continue

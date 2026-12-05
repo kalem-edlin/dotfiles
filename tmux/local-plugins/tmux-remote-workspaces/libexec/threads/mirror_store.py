@@ -204,6 +204,15 @@ def generation_dir(env, kind, key, gid):
     return os.path.join(base_dir(env, kind, key), "generations", gid)
 
 
+def read_generation(env, kind, key, gid):
+    """The record of one specific held generation (not the current one), or
+    None. B20: a take materializes the generations a checkpoint names."""
+    if not isinstance(gid, str) or not _GID_RE.match(gid):
+        return None
+    rec = rt.read_json(os.path.join(generation_dir(env, kind, key, gid), RECORD_NAME))
+    return rec if isinstance(rec, dict) and rec.get("generation_id") == gid else None
+
+
 def reject_local(env, kind, record, staging, reason):
     """Keep a refused payload for diagnosis under rejected/ (never current)."""
     key = key_of(kind, record)
@@ -231,6 +240,9 @@ def reject_local(env, kind, record, staging, reason):
 def authorize_locked(st, kind, record):
     """None when the record's host still controls the thread at that epoch
     (and, for a root, holds the worktree lock); otherwise the reason."""
+    if st.env.topology == "peer":
+        # B19: each peer authorizes against its own replicated winning claims.
+        return rt.peer_heavy.authorize(st, kind, record)
     thread = st.load_thread(record.get("thread_id"))
     if thread is None:
         return "unknown_thread"

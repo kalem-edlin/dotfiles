@@ -5,6 +5,10 @@
 # flock and a second instance exits at once, which is what makes a config
 # reload safe.
 #
+# In the peer topology (thread_mirroring.topology "peer") a peer starts the
+# peer loop instead of the client and mirror loop; observers and clients start
+# nothing here (observer-follow is a spot for the light-state unit).
+#
 # Nothing starts unless the mode is exactly "shadow" (docs:
 # remote-thread-mirroring-p2-plan.md, "Shadow isolation"); the mode is the
 # `rw threads mode` override when present, else thread_mirroring.mode
@@ -58,6 +62,32 @@ start_mirror_loop() {
   threads_detached "$RWTHREADS" mirror-loop --tmux-server-pid "$tmux_pid"
 }
 
+# Peer topology (B19, I43): the role of this host (peer, observer, client) as
+# rwthreads itself decides it, or nothing in the authority topology.
+threads_peer_role() {
+  "$RWTHREADS" whoami --json 2>/dev/null | jq -r '.role // empty' 2>/dev/null
+}
+
+# The peer loop (B19): replication, heavy mirroring, checkpoints. One per
+# host state namespace; it holds a flock, so a reload starts a process that
+# exits 0. Peers only.
+start_peer_loop() {
+  local tmux_pid
+  tmux_pid="$(threads_tmux_pid)"
+  if [ -n "$tmux_pid" ]; then
+    threads_detached "$RWTHREADS" peer-loop --tmux-server-pid "$tmux_pid"
+  else
+    threads_detached "$RWTHREADS" peer-loop
+  fi
+}
+
+# The observer's feed follower (B18) belongs to the light-state unit (W3):
+# start it here when that unit adds `observer-follow`, e.g.
+#   threads_detached "$RWTHREADS" observer-follow
+start_observer_follow() {
+  return 0
+}
+
 # Outside shadow, a feed.json left from an earlier shadow period would keep
 # the picker showing stale remote-thread rows, so it is removed. Nothing is
 # created and no other v2 path is touched.
@@ -74,6 +104,13 @@ threads_launch_main() {
     remove_stale_feed
     return 0
   fi
+  local role
+  role="$(threads_peer_role)"
+  case "$role" in
+    peer) start_peer_loop; return 0 ;;     # no authority client, no mirror loop
+    observer) start_observer_follow; return 0 ;;
+    client) return 0 ;;                    # a client stores nothing and runs nothing
+  esac
   local is_authority=0
   threads_is_authority && is_authority=1
   [ "$is_authority" = 1 ] || start_threads_client
