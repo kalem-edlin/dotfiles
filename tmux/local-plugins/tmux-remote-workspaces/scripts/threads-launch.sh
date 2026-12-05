@@ -81,11 +81,10 @@ start_peer_loop() {
   fi
 }
 
-# The observer's feed follower (B18) belongs to the light-state unit (W3):
-# start it here when that unit adds `observer-follow`, e.g.
-#   threads_detached "$RWTHREADS" observer-follow
+# The observer's feed follower (B18): one ssh feed per peer. It holds a
+# flock, so a reload starts a process that exits 0. Observers only.
 start_observer_follow() {
-  return 0
+  threads_detached "$RWTHREADS" observer-follow
 }
 
 # Outside shadow, a feed.json left from an earlier shadow period would keep

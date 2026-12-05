@@ -1419,6 +1419,16 @@ def cmd_observer_follow(env, args):
     if not peers:
         rt.err("no peers in the roster")
         return rt.EX_FAIL
+    if not once:
+        # One follower per namespace: a tmux reload launches another, which
+        # exits 0 while the first still holds this lock (held until exit).
+        rt.ensure_dir(light_dir(env))
+        lock_fd = os.open(os.path.join(light_dir(env), "follow.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(lock_fd)
+            return 0
     stop = threading.Event()
     feeds = Feeds(env)
     workers = [FeedWorker(env, e["alias"], feeds, stop, once) for e in peers]
