@@ -12,8 +12,8 @@ rwthreads.main() when thread_mirroring.topology is "peer":
   4. an invalid roster or a persisted-ID disagreement refuses every
      mutation with exit 7 while reads still run (B4, B5);
   5. peer-only commands run here: peer-init, peer-doctor, peer-hello,
-     peer-digest, peer-exchange, peer-sync, and the reserved start / send /
-     take (not built in W1).
+     peer-digest, peer-exchange, peer-sync, start / send (peer_start) and the
+     reserved take (not built yet).
 
 Later units add commands with `register(name, fn, mutating=True)`; a handler
 is `fn(env, args) -> exit code`.
@@ -130,6 +130,11 @@ def client_command(env, cmd, args):
             return rt.EX_USAGE
         stdin_text = subs._cfg_text(cfg)
         args = subs._relay_remote_args(args)  # the URL travels on stdin only
+    if cmd in ("start", "send"):
+        res = rt.peer_start.client_args(cmd, args)
+        if res is None:
+            return rt.usage_error(rt.peer_start.START_USAGE if cmd == "start" else rt.peer_start.SEND_USAGE)
+        args, stdin_text = res  # the prompt travels on stdin: the peer has no such file
     return psy.client_relay(env, cmd, args, stdin_text)
 
 
@@ -305,5 +310,6 @@ register("peer-doctor", cmd_peer_doctor, mutating=False)
 register("peer-digest", cmd_peer_digest, mutating=False)
 register("peer-exchange", cmd_peer_exchange)
 register("peer-sync", cmd_peer_sync)
-for _name, _unit in (("start", "B13"), ("send", "B14"), ("take", "B22")):
-    register(_name, cmd_not_built(_name, _unit))
+register("start", lambda env, args: rt.peer_start.cmd_start(env, args))  # B13 (peer_start)
+register("send", lambda env, args: rt.peer_start.cmd_send(env, args))  # B14 (peer_start)
+register("take", cmd_not_built("take", "B22"))

@@ -108,6 +108,7 @@ import peer_store  # noqa: E402
 import peer_watch  # noqa: E402
 import peer_sync  # noqa: E402
 import peer_cli  # noqa: E402
+import peer_start  # noqa: E402
 
 
 class _Self:
@@ -159,6 +160,10 @@ def _bind_siblings():
     peer_cli.ps = peer_store
     peer_cli.psy = peer_sync
     peer_cli.pc = peer_config
+    peer_start.rt = me
+    peer_start.ps = peer_store
+    peer_start.psy = peer_sync
+    peer_start.pc = peer_config
     subscriptions.ps = peer_store
 
 
@@ -2552,6 +2557,13 @@ commands:
   peer-digest | peer-exchange | peer-sync [--peer <alias>]   (peer topology)
       Anti-entropy: print this peer's digest, answer an exchange, or run
       digest + exchange against every reachable peer.
+  start --root <dir> --provider claude|pi [--worker <alias>] [--caller-tag <tag>]
+        --prompt-file <file>|-            (peer topology)
+      Create a thread and launch the provider in a detached tmux session.
+  send <id> --prompt-file <file>|-        (peer topology)
+      Paste a follow-up prompt into the thread's pane on its owner.
+  peer-sandbox init --state <dir> --peers <alias>=<host_id>:<role>,... [--self <alias>]
+      Write a separate namespace (config.json, rw wrapper) for live peer tests.
   client [--tmux-server-pid <pid>]
       Internal: the laptop's control-stream client (spool flush, heartbeat,
       feed.json). Non-authority hosts only.
@@ -2786,6 +2798,8 @@ def main(argv):
     env = Env()
     if argv and argv[0] == "mode":
         return cmd_mode(env, argv[1:])  # I32: the one command outside the gate
+    if argv and argv[0] == "peer-sandbox":
+        return peer_start.cmd_peer_sandbox(env, argv[1:])  # B26: writes a sandbox, reads nothing live
     code = gate(env)
     if code is not None:
         return code

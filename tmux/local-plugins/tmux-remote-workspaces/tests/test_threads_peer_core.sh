@@ -196,7 +196,7 @@ check "an observer reads its own copy and labels itself" jqok '.threads == [] an
 prw ob show "$THREAD" >/dev/null 2>&1
 eq "observer show of an unknown thread: 44" "$?" "44"
 prw pa start --root x --provider claude --prompt-file - </dev/null >/dev/null 2>&1
-eq "start is not built in this unit (exit 7, not a crash)" "$?" "7"
+eq "start with an empty prompt is a usage error (W2 builds start; exit 64)" "$?" "64"
 
 # ===========================================================================
 # B7/B8/B9 ingest on a peer: taps -> process-spool -> send_local
