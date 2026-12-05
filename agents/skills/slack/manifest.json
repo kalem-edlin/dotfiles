@@ -1,0 +1,29 @@
+{
+  "_metadata": {
+    "major_version": 1,
+    "minor_version": 1
+  },
+  "display_information": {
+    "name": "Dotfiles Slack",
+    "description": "Personal user-token app for the dotfiles slack skill: DMs, channel posts, thread replies and reactions as me."
+  },
+  "oauth_config": {
+    "scopes": {
+      "user": [
+        "chat:write",
+        "im:write",
+        "mpim:write",
+        "reactions:write",
+        "users:read",
+        "users:read.email",
+        "channels:read",
+        "groups:read"
+      ]
+    }
+  },
+  "settings": {
+    "org_deploy_enabled": false,
+    "socket_mode_enabled": false,
+    "token_rotation_enabled": false
+  }
+}

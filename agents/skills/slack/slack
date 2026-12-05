@@ -1,0 +1,231 @@
+#!/usr/bin/env bash
+# slack: DM people, post in channels, reply in threads and react, as the user,
+# through the Slack Web API with a user token (xoxp-). The token is
+# SLACK_USER_TOKEN, taken from the environment or else read from the dotfiles
+# root .env. How agents use it: SKILL.md beside this file. Runs on bash 3.2.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+usage:
+  slack dm    <user>[,<user>...] <text|->       DM (several users: group DM)
+  slack post  <channel> <text|->                new message in a channel
+  slack reply <permalink> <text|-> [--broadcast]
+  slack reply <channel> <ts> <text|-> [--broadcast]
+  slack react <permalink> <emoji>
+  slack react <channel> <ts> <emoji>
+  slack user  [<user>]                          print a user's ID and names (default: you)
+
+<user>     @handle, display name, full name, email, or U... ID
+<channel>  #name or C.../G.../D... ID
+<text>     Slack mrkdwn; "-" reads it from stdin
+--dry-run  resolve names, print what would be sent, send nothing
+--broadcast  also show the thread reply in the channel
+Sends print the new message's permalink, which reply and react accept.
+EOF
+}
+
+die() { printf 'slack: %s\n' "$*" >&2; exit 1; }
+
+here=$(cd "$(dirname "$(realpath "$0")")" && pwd)
+root=$(cd "$here/../../.." && pwd)
+if [ -z "${SLACK_USER_TOKEN:-}" ] && [ -r "$root/.env" ]; then
+  # shellcheck disable=SC1091
+  . "$root/.env"
+fi
+
+dry_run=0
+broadcast=0
+args=()
+for a in "$@"; do
+  case "$a" in
+    --dry-run) dry_run=1 ;;
+    --broadcast) broadcast=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) args+=("$a") ;;
+  esac
+done
+set -- ${args[@]+"${args[@]}"}
+[ $# -ge 1 ] || { usage >&2; exit 2; }
+
+# call METHOD [key=value ...]: form-encoded POST, prints the raw JSON. The
+# token goes to curl as a config on a file descriptor, so it never shows in
+# the process list.
+call() {
+  local method=$1 kv
+  shift
+  local data=()
+  for kv in "$@"; do data+=(--data-urlencode "$kv"); done
+  curl -sS --max-time 20 \
+    -K <(printf 'header = "Authorization: Bearer %s"\n' "$SLACK_USER_TOKEN") \
+    ${data[@]+"${data[@]}"} "https://slack.com/api/$method" ||
+    die "$method: request failed"
+}
+
+# api METHOD [key=value ...]: call, then die with Slack's error unless ok.
+api() {
+  local out
+  out=$(call "$@") || exit 1
+  [ "$(jq -r '.ok' <<<"$out")" = true ] && { printf '%s' "$out"; return; }
+  fail "$1" "$out"
+}
+
+# fail METHOD JSON: dies with the error in a not-ok response.
+fail() {
+  local method=$1 out=$2 err
+  err=$(jq -r '.error // "unknown_error"' <<<"$out")
+  case "$err" in
+    missing_scope) die "$method: missing_scope (needs $(jq -r '.needed' <<<"$out")); add it under User Token Scopes in the app's OAuth settings and reinstall" ;;
+    not_in_channel) die "$method: not_in_channel (you are not a member of that channel)" ;;
+    invalid_auth|not_authed|token_revoked|account_inactive) die "$method: $err (check SLACK_USER_TOKEN in $root/.env)" ;;
+    *) die "$method: $err" ;;
+  esac
+}
+
+# paged METHOD JQ_FILTER [key=value ...]: runs a cursor-paged list method and
+# prints JQ_FILTER (raw) over every page.
+paged() {
+  local method=$1 filter=$2 cursor="" out
+  shift 2
+  while :; do
+    out=$(api "$method" limit=1000 "cursor=$cursor" "$@") || exit 1
+    jq -r "$filter" <<<"$out"
+    cursor=$(jq -r '.response_metadata.next_cursor // ""' <<<"$out")
+    [ -n "$cursor" ] || break
+  done
+}
+
+resolve_user() {
+  local q=$1 rows matches n
+  if [[ $q =~ ^[UW][A-Z0-9]{6,}$ ]]; then printf '%s' "$q"; return; fi
+  if [[ $q =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]]; then
+    rows=$(api users.lookupByEmail "email=$q") || exit 1
+    jq -r '.user.id' <<<"$rows"
+    return
+  fi
+  q=$(printf '%s' "${q#@}" | tr '[:upper:]' '[:lower:]')
+  rows=$(paged users.list '.members[] | select(.deleted | not)
+    | [.id, .name, (.real_name // ""), (.profile.display_name // "")] | @tsv') || exit 1
+  matches=$(awk -F'\t' -v q="$q" \
+    'tolower($2)==q || tolower($3)==q || tolower($4)==q {print $1"\t@"$2"\t"$3}' <<<"$rows")
+  n=$(grep -c . <<<"$matches" || true)
+  [ "$n" -ge 1 ] || die "no user matches '$1'"
+  [ "$n" -eq 1 ] || die "'$1' matches several users, pass one ID:"$'\n'"$matches"
+  cut -f1 <<<"$matches"
+}
+
+resolve_channel() {
+  local q=$1 rows id
+  if [[ $q =~ ^[CGD][A-Z0-9]{6,}$ ]]; then printf '%s' "$q"; return; fi
+  q=${q#\#}
+  rows=$(paged conversations.list '.channels[] | [.id, .name] | @tsv' \
+    types=public_channel,private_channel exclude_archived=true) || exit 1
+  id=$(awk -F'\t' -v q="$q" '$2==q {print $1; exit}' <<<"$rows")
+  [ -n "$id" ] || die "no channel #$q that you can see"
+  printf '%s' "$id"
+}
+
+# target ARGS...: sets channel, ts, thread_root and used (args consumed) from
+# a permalink or from "<channel> <ts>".
+target() {
+  local p=$1
+  if [[ $p =~ ^https?://[^/]*slack\.com/archives/([A-Z0-9]+)/p([0-9]{10})([0-9]{6}) ]]; then
+    channel=${BASH_REMATCH[1]}
+    ts="${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
+    thread_root=$ts
+    if [[ $p =~ [?\&]thread_ts=([0-9]+\.[0-9]+) ]]; then thread_root=${BASH_REMATCH[1]}; fi
+    used=1
+  else
+    [ $# -ge 2 ] || die "expected a permalink, or a channel and a ts"
+    channel=$(resolve_channel "$1") || exit 1
+    ts=$2
+    [[ $ts =~ ^[0-9]+\.[0-9]+$ ]] || die "'$ts' is not a message ts (like 1733400000.123456)"
+    thread_root=$ts
+    used=2
+  fi
+}
+
+read_text() {
+  local t=$1
+  if [ "$t" = - ]; then t=$(cat); fi
+  [ -n "$t" ] || die "empty message"
+  printf '%s' "$t"
+}
+
+# send CHANNEL TEXT [THREAD_TS]: posts and prints the permalink.
+send() {
+  local params=("channel=$1" "text=$2") out ch ts link
+  if [ -n "${3:-}" ]; then params+=("thread_ts=$3"); fi
+  if [ "$broadcast" = 1 ]; then params+=("reply_broadcast=true"); fi
+  if [ "$dry_run" = 1 ]; then
+    printf 'dry run: chat.postMessage'; printf ' %q' "${params[@]}"; echo
+    return
+  fi
+  out=$(api chat.postMessage "${params[@]}") || exit 1
+  ch=$(jq -r .channel <<<"$out")
+  ts=$(jq -r .ts <<<"$out")
+  link=$(api chat.getPermalink "channel=$ch" "message_ts=$ts") || { echo "sent: channel=$ch ts=$ts"; return; }
+  jq -r .permalink <<<"$link"
+}
+
+cmd=$1; shift
+[ -n "${SLACK_USER_TOKEN:-}" ] ||
+  die "SLACK_USER_TOKEN is not set; add it to $root/.env (setup: $here/SKILL.md)"
+
+case "$cmd" in
+  dm)
+    [ $# -eq 2 ] || { usage >&2; exit 2; }
+    text=$(read_text "$2") || exit 1
+    ids=""
+    IFS=, read -ra who <<<"$1"
+    for u in "${who[@]}"; do
+      id=$(resolve_user "$u") || exit 1
+      ids="${ids:+$ids,}$id"
+    done
+    if [ "$dry_run" = 1 ]; then
+      echo "dry run: conversations.open users=$ids"
+      send "<dm with $ids>" "$text"
+    else
+      out=$(api conversations.open "users=$ids") || exit 1
+      send "$(jq -r .channel.id <<<"$out")" "$text"
+    fi
+    ;;
+  post)
+    [ $# -eq 2 ] || { usage >&2; exit 2; }
+    text=$(read_text "$2") || exit 1
+    ch=$(resolve_channel "$1") || exit 1
+    send "$ch" "$text"
+    ;;
+  reply)
+    target "$@"; shift "$used"
+    [ $# -eq 1 ] || { usage >&2; exit 2; }
+    text=$(read_text "$1") || exit 1
+    send "$channel" "$text" "$thread_root"
+    ;;
+  react)
+    target "$@"; shift "$used"
+    [ $# -eq 1 ] || { usage >&2; exit 2; }
+    name=${1#:}; name=${name%:}
+    if [ "$dry_run" = 1 ]; then
+      echo "dry run: reactions.add channel=$channel timestamp=$ts name=$name"
+      exit 0
+    fi
+    out=$(call reactions.add "channel=$channel" "timestamp=$ts" "name=$name") || exit 1
+    case "$(jq -r '.error // "ok"' <<<"$out")" in
+      ok) echo "reacted :$name:" ;;
+      already_reacted) echo "already reacted :$name:" ;;
+      *) fail reactions.add "$out" ;;
+    esac
+    ;;
+  user)
+    if [ $# -eq 0 ]; then
+      out=$(api auth.test) || exit 1
+      id=$(jq -r .user_id <<<"$out")
+    else
+      id=$(resolve_user "$1") || exit 1
+    fi
+    out=$(api users.info "user=$id") || exit 1
+    jq -r '.user | [.id, "@" + .name, (.real_name // ""), (.profile.display_name // "")] | @tsv' <<<"$out"
+    ;;
+  *) usage >&2; exit 2 ;;
+esac

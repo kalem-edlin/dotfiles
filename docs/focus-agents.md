@@ -261,7 +261,8 @@ register one tool name, so this yield is the only way a repo copy can win;
 the content-engine harness ships `web.ts` this way.
 
 Keys come from the gitignored `.env` at the dotfiles root (`.env.example`
-lists them; today only `EXA_API_KEY`). The two launchers source it with
+lists them: `EXA_API_KEY`, and `SLACK_USER_TOKEN`, which the `slack` skill's
+script also reads from the file itself). The two launchers source it with
 `set -a` inside a subshell (`pif`) or just before `exec` (`claudef`), so
 only the launched process sees the values; bare `pi` and `claude`, and the
 interactive shell, do not. The file is copied
