@@ -113,12 +113,16 @@ def read_tar(fileobj, dest):
 # ---------------------------------------------------------------------------
 
 
-def push_generation(env, kind, record, staging):
-    """Send a staged generation to the authority. The staging directory is
-    left in place (the caller discards it). -> (result, detail) where result
-    is "promoted", "rejected" or "unreachable"."""
+def push_generation(env, kind, record, staging, dest=None):
+    """Send a staged generation to the authority, or (peer topology, B19) to
+    the peer `dest`. The staging directory is left in place (the caller
+    discards it). -> (result, detail) where result is "promoted", "rejected"
+    or "unreachable"."""
     ms.write_record(staging, record)
-    argv = rt.ssh_argv(env, rt.remote_command(["receive-generation", "--kind", kind]), keepalive=True)
+    cmd = ["receive-generation", "--kind", kind]
+    if dest:
+        cmd = rt.peer_sync.peer_args(env, cmd)  # carries the membership fingerprint (B6)
+    argv = rt.ssh_argv(env, rt.remote_command(cmd), keepalive=True, dest=dest)
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE)
@@ -186,7 +190,7 @@ def cmd_receive_generation(env, args):
 def cmd_fetch_generation(env, args):
     """Authority: write the current generation of <kind>/<key> as a tar
     stream on stdout. `--have <gid>` names what the caller already holds."""
-    kind = key = have = None
+    kind = key = have = gid = None
     i = 0
     try:
         while i < len(args):
@@ -196,17 +200,19 @@ def cmd_fetch_generation(env, args):
                 key = args[i + 1]
             elif args[i] == "--have":
                 have = args[i + 1]
+            elif args[i] == "--gid":  # B19: one named generation (a checkpoint's payload)
+                gid = args[i + 1]
             else:
                 raise ValueError
             i += 2
     except (IndexError, ValueError):
         kind = None
     if kind not in ms.KINDS or not key or not ms.safe_relpath(key) or "/" in key:
-        return rt.usage_error("fetch-generation --kind root|conversation --key <key> [--have <gid>]")
+        return rt.usage_error("fetch-generation --kind root|conversation --key <key> [--have <gid>] [--gid <gid>]")
     if not env.is_authority():
         rt.err("fetch-generation runs on the authority")
         return rt.EX_FAIL
-    rec = ms.read_current(env, kind, key)
+    rec = ms.read_current(env, kind, key) if gid is None else ms.read_generation(env, kind, key, gid)
     if rec is None:
         return EX_NONE
     gen_dir = ms.generation_dir(env, kind, key, rec["generation_id"])

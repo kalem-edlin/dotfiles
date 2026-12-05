@@ -807,17 +807,22 @@ def _safe_dest_home(dest_home):
     return real
 
 
-def materialize_conversation(env, thread_id, dest_home, dest_path):
+def materialize_conversation(env, thread_id, dest_home, dest_path, gid=None, real=False):
     """Sandbox/test proof seam: install the current conversation generation
     of a thread into `dest_home` through the adapter's install (HOME redirected),
     rewriting every path to `dest_path`.
 
+    Peer take (B22): `gid` names the checkpoint's generation (never the
+    independently newest one) and `real=True` installs into this host's own
+    home (the take is the one caller allowed to).
+
     -> {generation_id, installed, resume_cmd}. Raises ConvError."""
-    real_home = _safe_dest_home(dest_home)
+    real_home = os.path.realpath(dest_home) if real and os.path.isdir(dest_home) else _safe_dest_home(dest_home)
     if not isinstance(dest_path, str) or not os.path.isabs(dest_path) or "\0" in dest_path or "\n" in dest_path:
         raise ConvError("--dest-path must be an absolute path", rt.EX_USAGE)
-    rec = ms.read_current(env, "conversation", thread_id)
-    if rec is None and not env.is_authority():
+    rec = ms.read_current(env, "conversation", thread_id) if gid is None else \
+        ms.read_generation(env, "conversation", thread_id, gid)
+    if rec is None and gid is None and not env.is_authority():
         res, detail = mt.pull_generation(env, "conversation", thread_id)
         if res not in ("promoted", "current"):
             raise ConvError("no conversation generation to materialize (%s %s)" % (res, detail), rt.EX_FAIL)
