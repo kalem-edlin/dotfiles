@@ -1,6 +1,6 @@
 # Remote thread mirroring and control
 
-Status: design accepted. P0 and P1 are built in shadow mode (2026-11-22, contract below). P2 is built in shadow mode with its automated proofs passing (2026-11-25, "P2 build outcomes" at the end); its real-host drills are still pending. The 2026-11-28 revision (event-driven sync, `rw threads mode`, wake-up registrations, end of file) replaces its timed passes. The 2026-11-24 revision (heavy roots, shared control plane) is accepted and amends P2 to P4. The 2026-12-04 revision adds optional authenticated webhook wake-ups: a subscriber can hand a secret over the same channel as the URL and have the shipped hook send it as a Bearer token or a Stripe-style HMAC header (revision note; see the subscribe section, I35, D20 and R19). Everything stays behind the `thread_mirroring.mode` flag with current `rw` behavior as the default until the prototype passes the validation phases below.
+Status: design accepted. P0 and P1 are built in shadow mode (2026-11-22, contract below). P2 is built in shadow mode with its automated proofs passing (2026-11-25, "P2 build outcomes" at the end); its real-host drills are still pending. The 2026-11-28 revision (event-driven sync, `rw threads mode`, wake-up registrations) replaces its timed passes. The 2026-11-24 revision (heavy roots, shared control plane) is accepted and amends P2 to P4. The first 2026-12-04 revision adds optional authenticated webhook wake-ups. The final 2026-12-04 revision, "Peer hosts, uniform root mirrors and observer state" at the end, removes the single authority and supersedes the topology-specific decisions and implementation contracts named there. Everything stays behind the `thread_mirroring.mode` flag with current `rw` behavior as the default until the revised validation phases pass.
 
 Related current-system documentation:
 
@@ -267,7 +267,7 @@ Apply the configured timeout, kill the hook process group on expiry, and record 
 
 This behavior works while the laptop is offline because the authority owns both the journal and hook. If an event originated on an offline laptop and has not reached the authority, no authority-side wake can occur until connectivity returns.
 
-When wake-up registrations (D20) match the event, the payload is the event plus `subscriptions: [{subscription_id, target, tag}]`; the hook delivers to each target. The tracked config ships `["hooks/on-status-webhook"]` (a relative argv[0] containing a slash resolves beside `config.json`, I33), which POSTs to http(s) targets and ignores events without registrations.
+When wake-up registrations (D20) match the event, the payload is the event plus `subscriptions: [{subscription_id, target, tag, auth?, header?, secret?}]`; the hook delivers to each target. The tracked config ships `["hooks/on-status-webhook"]` (a relative argv[0] containing a slash resolves beside `config.json`, I33), which POSTs to http(s) targets and ignores events without registrations.
 
 ## Handoff sequence
 
@@ -754,3 +754,148 @@ Production settings (120 s safety pass, 1 s coalesce), 25 turns: conversation pr
 - R18 A registration is consumed when claimed, so a failed or timed-out POST loses that wake. Consumers that must not miss one should pair `subscribe` with a later `watch --after`, or re-subscribe with `--after` on startup.
 - R19 Registration targets and, when the subscriber supplied one, the auth secret are stored at rest on the authority in 0600 files under a 0700 directory, and in the hook payload file for the hook's lifetime (deleted by `run-hook`; a SIGKILLed supervisor would leave it).
 - R20 The loop notices that its tmux server died only at its next wake-up, at most one safety interval later, so a replacement loop wakes the old one through its FIFO to take over.
+
+## Revision 2026-12-04: peer hosts, uniform root mirrors and observer state
+
+Status: accepted. This revision replaces the single always-on authority with equal peer hosts and incorporates the 2026-12-04 peer-host decisions. The P0-P2 build outcomes above remain an accurate record of the current shadow implementation. They are not proof of this topology.
+
+### Supersession and retained decisions
+
+The authority-specific parts of D1-D8 and D13-D20 are superseded as follows: D2, D5, D7, D13-D17 and D19 are replaced by D21-D28 below; D1, D3, D4, D6, D8 and D20 are amended by them. D12's status-only tracked-root exception is replaced by D24. D18 remains unchanged: all host traffic uses OpenSSH over the tailnet. D9-D11 remain unchanged except that every peer, rather than one authority, evaluates eligibility and stores takeable generations.
+
+The topology-specific implementation contracts I2-I5, I8-I14, I16, I18-I20, I22, I25 and I31-I35 are superseded by I36-I44. The generation payload, validation and retention work in I17, I21, I23, I24 and I26 remains the implementation base. The first 2026-12-04 webhook revision remains part of the contract. Where older active prose names an authority, fixed laptop, global integer sequence or status-only tracked root, this revision controls; that prose describes the current shadow implementation and migration source, not the peer target.
+
+### Decisions
+
+#### D21 Peers, observers and clients have separate roles
+
+A configured **peer** may own roots and threads, stores the replicated control plane and complete checkpoints, and may deliver hooks for work it owns. No peer is special because it is a laptop, mini or usually online. Every peer has an immutable host ID used for conflict ordering and a changeable alias used for display and SSH.
+
+A configured **observer** receives the read-only light state from D25 and status journals. It never receives source file payloads, credential fields, subscription targets or subscription secrets; never owns, takes, starts or runs a thread; never holds a root lock; and never runs a status hook. The Grok Bot host `grokbot-user-156026500` is an observer.
+
+An unconfigured **client** stores no replica. It may call a reachable peer's public commands but can never become an owner. “Every host” in the peer rules means every configured peer, not observers or clients.
+
+Peer configuration is an ordered list of `{alias, host_id, role}` records. Every peer must be mutually reachable over the existing SSH aliases and must use the same membership and order. A new peer may receive replicated state immediately but is not a take destination until it holds a complete checkpoint for that root and thread.
+
+#### D22 Thread control and root locks are replicated claims
+
+Each thread has one immutable control claim `(epoch, owner_host_id)`. Each tracked root has a separate lock claim `(root_epoch, owner_host_id, thread_id|null)`, so two different threads cannot use unrelated thread epochs to claim the same worktree. The lexicographically larger tuple wins; host IDs, not aliases, break equal-epoch ties.
+
+The winning owner is in charge of its local thread journal, provider binding, checkpoints, worktree, hook delivery and pending prompt delivery. It alone may start another turn or publish current status. Local file locks serialize operations on one host. Replicated claims settle conflicts between hosts after they exchange state.
+
+Two isolated peers may both write before learning of the other claim. The tuple rule converges deterministically but does not fence an isolated old owner. Preventing that would require a quorum or witness and would contradict the accepted rule that one reachable peer may force a take. The recovery rule in D26 contains the conflict without claiming that it prevented split brain.
+
+#### D23 A checkpoint is the takeable unit
+
+A complete checkpoint is one immutable record that pairs a validated source generation, a validated conversation generation when the root has a thread, the root tree hash, the source fingerprint covering Git refs, index, patches, untracked and included ignored state, the transcript fingerprint, the owner claim, the root-lock claim and the peers that hold both payloads. A root without an agent pairs its source generation with a null conversation generation. Independently selected “latest” source and conversation generations are never a take source.
+
+A clean take asks the reachable owner to quiesce at a turn boundary, publish one checkpoint, increment and transfer the thread and root claims, and let the destination materialize and resume. The current user-facing `/remote-handoff` and `rw` handoff commands call this path in control mode.
+
+For a forced take, the serving peer first exchanges state with every reachable peer. The destination uses its newest complete local checkpoint, or fetches the newest complete checkpoint from a reachable peer before claiming. It then increments both claims from the greatest values it has observed. A missing complete checkpoint refuses the take. When the last committed status is `working`, forced take remains pending unless the caller explicitly uses `--when now`.
+
+Before confirmation, forced take shows the old owner's last status and its age, the selected checkpoint time, and whether the latest replicated file map from D25 is newer than that checkpoint. This reports known exposure; it does not pretend an unreachable owner's final writes are visible.
+
+#### D24 Every rw root mirrors under one rule
+
+Every root tracked by `rw` has a replicated root record and source generations, whether or not an agent thread exists. There are no handoff-only roots. In control mode, plain `rw handoff`, `handback` and `reclaim` fold into the same root-claim, checkpoint and recovery path as thread takes. Shadow mode continues to leave the legacy commands untouched.
+
+Heavy file content mirrors to every peer on these triggers:
+
+- within D3's bounds after each associated turn starts or ends;
+- before a clean handoff or take changes control;
+- best effort on sleep, without delaying sleep; and
+- on the safety pass, about every two minutes, for changes made outside a turn.
+
+A peer becomes takeable for a root only after it holds the latest complete checkpoint advertised for that root. D9-D11 exclusions, first-generation cap and submodule handling still apply. A `never_mirror` entry now means the root cannot enter the rw root registry at all: `handoff`, `take` and remote `start` refuse it, while a local thread may still publish status. This keeps host-bound toolchains and locked Ghidra data local without creating a handoff-only or status-only tracked root.
+
+#### D25 Light state follows every change
+
+For each tracked root, the owner maintains a file map containing path, type, mode, size, mtime and content hash. File hashes roll into directory hashes and one root tree hash. A changed-path cache rehashes only affected files; a full safety scan repairs missed notifications. Changes are coalesced for a few seconds, then the updated map and tree hash replicate to every peer and observer without waiting for a heavy source generation.
+
+An open thread's provider transcript replicates to peers on the same debounced change path. That private transcript replica is recovery and inspection state; only a D23 paired checkpoint makes a destination takeable. The observer receives only transcript size, modification time and content hash plus a metadata-only status projection: `thread_id`, winning owner and epoch, status, event ID, cursor, timestamps and root identity. It receives no caller tag, user or assistant text, message field, user prompt, partial Working text, thinking, tool argument or result, system message, provider path or raw transcript record. Observer `show` returns status, owner, age, tree/transcript hashes and freshness with `message: null`; reading assistant text requires a peer.
+
+The light path never carries root file contents, Git objects, patches, untracked archives, environment files, credential fields or subscription data to an observer. A newer map or transcript hash tells a reader exactly what owner state was observed and that heavy content may still lag; neither is a resumable generation.
+
+#### D26 A returning losing owner keeps both states
+
+Before a returning host starts another turn, it exchanges claims. If its claim loses, it stops the stale provider and freezes the local root. It compares the live root tree hash with the exact checkpoint tree hash from which the winning owner took control, and independently compares the full source/Git-state and transcript fingerprints recorded by D23.
+
+Only equality of all applicable fingerprints means nothing unique remains. Any difference creates an immutable recovery generation before the stale workspace is made non-writable; a transcript-only or Git-state-only difference still counts. For a Git root, rw creates a deterministic recovery ref and preserves the refs, index, staged and unstaged patches, untracked and included ignored payloads, submodule state and conversation state. A Git branch alone is insufficient. For a plain root, rw materializes a sibling recovery directory. The recovery record names the losing and winning claims, the base checkpoint and which fingerprints differed.
+
+Recovery data is surfaced by `rw threads show`, `rw status` and the picker. It is never auto-merged, overwritten, pruned or deleted. Cleanup requires an explicit later user action outside takeover.
+
+#### D27 Journals, routing and commands are peer based
+
+Status events are immutable and deduplicate by `event_id`. They carry the owner host ID, owner epoch and a per-origin sequence. Peers retain their union. Current status comes only from the winning claim's events; losing-branch events remain available for recovery and diagnosis.
+
+A global authority-assigned integer sequence cannot survive a partition. The peer syntax is `rw threads watch ... [--after <cursor>]` and `rw threads subscribe ... [--after <cursor>]`. Each event and snapshot JSON object includes an opaque `cursor`; `matched` returns the matched event's cursor, `armed` returns its baseline cursor, and each webhook body includes the matched cursor. A consumer passes that token back unchanged and never parses or orders it. Migration also accepts a decimal legacy `--after` only for events imported from the old mini journal and emits an opaque cursor thereafter. The numeric `sequence` field remains during migration as the event origin's sequence, not a global ordering promise. Webhook payloads retain stable `event_id` and `subscription_id` values.
+
+`rw` first tries the cached current owner, then reachable peers in configured order. The first reachable peer reconciles with all peers it can reach before mutating state. Host order chooses a route, never a winner. Reads may come from a replica and report its serving host and freshness. `send` is delivered only by the winning owner; another peer queues it or tells the caller to take, never pastes into a stale pane.
+
+Any reachable peer accepts `start`; that peer is the default owner, and the existing `--worker <alias>` option may name another takeable peer. Any reachable peer also accepts `list`, `show`, `watch`, `subscribe`, `send` and `take`, then serves locally or routes by these rules. The Grok Bot uses the same interface as a human client.
+
+#### D28 The observer is a read fallback, not another control plane
+
+The current owner pushes D25 light-state revisions and metadata-only status events to configured observers over the tailnet. Any reconciled peer may repair an observer gap. The observer merges immutable event metadata and replaces keyed light-state records, but originates no control record and participates in no winner decision.
+
+The observer exposes only `list`, `show` and bounded journal reads from its local copy. It refuses `start`, `send`, `take`, `subscribe`, `unsubscribe`, blocking `watch`, generation transfer and hook commands. Bots use it only when no peer is reachable. Webhook subscription through a peer remains the only wake mechanism, so the observer adds no second hook runner, secret store or notification path.
+
+#### D29 Subscriptions and authenticated hooks remain owner delivered
+
+Subscription records, expiry records, unsubscribe tombstones, `(subscription_id, event_id)` claim tombstones and delivery-attempt records replicate to every peer, including each subscription's opaque target and optional `auth`, `header` and `secret`. They never replicate to observers or clients. Files remain 0600 under 0700 state directories.
+
+A subscribe sent through a non-owner peer is forwarded to the winning owner. It returns `armed` only after that owner atomically checks its merged journal position and stores the registration; if the owner is unreachable, subscribe exits 6 rather than claim a wake it cannot guarantee. Only the winning owner claims a subscription while committing its matching event and starts the hook. Normal reconciliation therefore cannot redeliver it. During a partition, isolated owners may both deliver; this rare duplicate is accepted. Consumers deduplicate by the stable subscription and event IDs and recover missed wakes through the journal.
+
+Commit `964c707` remains wire-compatible: the URL-file/stdin channel, limits, unauthenticated POST behavior, Bearer and Stripe-style HMAC fields, exact `"<unix>.<body>"` signing, private hook payload, and ban on URLs or secrets in argv, environment and logs do not change. Migration preserves each active subscription's ID, target, tag, expiry, auth fields and secret; it converts the old mini `after` integer to an opaque cursor and replicates the resulting record before peer control starts.
+
+#### D30 Peer cutover imports the existing shadow state once
+
+The current `authority/` store remains the only writer while peer shadow is proved. An idempotent importer takes one locked snapshot of the authority store and legacy rw ownership records. It preserves stable thread and subscription IDs, provider bindings, caller tags on peers, pins, journal event IDs, statuses, generation IDs and indexes, complete-host facts, pending/error records, root identities and current ownership. It maps each integer control epoch to `(epoch, configured_host_id)`, creates separate root claims from the worktree locks and ownership records, and converts journal positions to I39 cursors.
+
+Existing independent source and conversation pointers become a D23 checkpoint only when both records name the same owner epoch, validate, and are complete on that peer. A root without a thread needs only its validated source. Anything else imports for history but remains non-takeable until the current owner publishes a fresh paired checkpoint.
+
+Control cutover is one explicit operation: stop and quiesce the authority client, mirror loop and publisher flushers; take and import a final locked snapshot; compare record counts, IDs, event IDs, generation fingerprints and active subscriptions on every peer; then write one replicated cutover marker containing the snapshot hash and membership fingerprint before enabling peer writes and peer publisher taps. The old `authority/` tree becomes read-only migration evidence. No process may write both stores or relay to the old authority after the marker.
+
+A failure before the marker leaves the authority path active and discards only peer staging. A failure after the marker leaves peer control active and requires the existing explicit safe rollback; it never silently re-enables the authority path. The importer is rerunnable against the same snapshot hash without creating a second claim, event, binding, generation or hook delivery.
+
+### Implementation invariants
+
+- **I36 Peer state.** Replace `authority/` with a local `peer/` store holding immutable claims, root and thread records, events, checkpoints, generation indexes, subscriptions and tombstones. One local flock protects each atomic mutation; anti-entropy merges immutable records and deterministic keyed winners.
+- **I37 Identity and membership.** A peer's persisted immutable host ID must match the configured ID. Alias changes do not alter conflict order. Membership or order drift is a `rw doctor` error and blocks take, start and control transfer while reads remain available.
+- **I38 Checkpoint promotion.** Existing staging, hash validation and atomic generation promotion stay. A checkpoint is advertised only after both referenced payloads validate locally. `complete_hosts` is derived from peer acknowledgements of that paired record.
+- **I39 Journal cursors.** Events use `(origin_host_id, origin_sequence)` plus `event_id`; opaque cursors carry the observed position per origin. Every event, snapshot, matched/armed result and webhook exposes the cursor described by D27. A one-shot watch or subscribe checks merged current state and records its cursor atomically under the local peer lock.
+- **I40 Replication loop.** Event and control changes kick immediate all-peer anti-entropy. D24 heavy triggers carry checkpoint payloads. D25 filesystem and transcript changes update the cached light projection after a short debounce. The safety pass reconciles claims, maps, events, tombstones and missing payloads.
+- **I41 Owner gate and recovery.** Provider turn start, source capture, status commit, prompt paste and hook dispatch re-read the local winning thread and root claims. A host that learns it lost blocks those actions, stops the stale provider, hashes the frozen root and completes D26 before ordinary cleanup.
+- **I42 Observer projection.** Observer records have a separate schema and transport command containing only thread/root summaries, file maps, transcript size/mtime/hash and D25's metadata-only status fields. The sender omits all free-form text, caller tags and message fields. The receiver rejects unknown fields, raw transcripts, credential and subscription fields, and source payload members; it has no dispatch path for owner or hook operations.
+- **I43 Routing and launch.** Public commands share one resolver: cached owner, then configured peer order. A mutation reconciles reachable peers before applying its precondition. The launcher starts the replication and mirror loops on every peer, the projection receiver on observers, and neither on clients.
+- **I44 Migration gate.** Peer control mode refuses to start without D30's replicated cutover marker matching the local membership fingerprint. The importer records its source snapshot hash and is idempotent. Launch and publisher gates select exactly one store generation, so authority and peer writers cannot overlap.
+
+### Failure behavior
+
+- **Owner unreachable:** reads use a peer replica. A mutation queues for the owner or requires an explicit forced take. No checkpoint means no take.
+- **Peer partition:** both sides may temporarily write. On contact the greater claims win and D26 preserves a differing losing tree and conversation.
+- **Light map newer than checkpoint:** report it before forced take. The newer map is evidence of possible loss, not materializable file content.
+- **Observer unavailable or stale:** peer operation is unaffected. Observer reads mark their source and age; it never becomes an owner or wake path.
+- **Subscription race:** duplicate partition delivery is accepted; missed delivery still recovers from the replicated journal.
+- **New or lagging peer:** it may serve reads but is not a take destination until the paired checkpoint is complete locally.
+
+### Risks
+
+- **R21 Live split brain.** A forced take during a partition can leave two writers until claims meet. Recovery preserves both histories but cannot undo external side effects produced by two agents.
+- **R22 Light-state cost.** Hashing changed large files and replicating active transcripts may consume CPU, bandwidth and observer disk. Debouncing, changed-path hashing and measured caps must keep it below the agent loop's latency budget.
+- **R23 Wider secret storage.** Every peer stores subscription targets and secrets. Compromise of any peer exposes them; observers and clients must be proven unable to receive those fields.
+- **R24 Duplicate wake.** Isolated owners can both POST one subscription event. Stable IDs make the duplicate detectable but do not force a consumer to implement deduplication correctly.
+- **R25 Recovery growth.** Recovery generations are never automatically pruned, so repeated partitions can consume unbounded disk until the user resolves them.
+- **R26 Membership drift.** Different host IDs, roles or order can produce stale routes or unsafe claims. I37 blocks mutations instead of guessing.
+- **R27 Observer sensitivity and staleness.** The observer holds root names, file names, timestamps and hashes. It contains no free-form conversation text, caller tag, source payload, raw transcript, credential field or hook secret, but names and hashes are still private metadata. Observer state needs private storage and must label stale reads.
+- **R28 Peer fan-out.** Uniform roots and complete checkpoints multiply storage and first-sync traffic by the peer count. A lagging peer remains readable but non-takeable.
+- **R29 Cutover split state.** A crash or stray legacy process around migration could create two writable stores. D30 and I44 require a final quiesce, verified snapshot and one-way marker; P2P must fault every boundary.
+
+### Revised phases and proof
+
+The existing P0-P2 tests continue to protect reusable payload and status behavior. Add a peer-shadow migration phase before control:
+
+- **P2P Peer shadow.** Three sandbox peers and one observer replicate claims, journals, light maps, open transcripts, subscriptions, tombstones and paired checkpoints. Prove equal-epoch host-ID tie-breaks, different-thread root-lock conflicts, opaque cursor reconnect and legacy-cursor migration, membership-drift refusal, exact observer allowlisting with no free-form text or caller tag, `never_mirror` registry refusal, and that a new peer is not takeable before checkpoint completion. Prove every admitted rw root, including one with no thread, mirrors under D24. Run D30 twice against the same fixture and prove stable IDs/counts, no duplicate event or hook, invalid independent generation pairs remain non-takeable, pre-marker failure leaves authority active, and the cutover marker leaves only peer writers.
+- **P3 Peer control.** Prove clean handoff and forced take, the `working`/`--when now` guard, simultaneous partition takes, owner-only prompt and hook delivery, returning-owner stand-down, separate tree, Git-state and transcript fingerprint comparisons, transcript-only recovery, Git recovery ref plus payload, plain-root sibling recovery, and no automatic deletion. Legacy `rw handoff`, handback and reclaim must use this path in control mode.
+- **P4 Consumer and observer trial.** From the Grok Bot observer host, start a thread through each reachable peer, subscribe through that peer, receive awaiting/done without polling, continue with `send`, and read the observer copy with all peers unreachable. Prove the observer refuses ownership, blocking watch, subscription, secrets and file payloads.
+- **P5 Partition soak and cutover.** Add real three-peer partition/heal, stale routing, peer restart, membership change, every-root safety pass, light-before-heavy lag, duplicate webhook and recovery-retention drills. Cutover still requires no unresolved generation-integrity failure; accepted duplicate hooks and preserved recovery branches are recorded outcomes, not failures.
