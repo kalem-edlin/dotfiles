@@ -638,4 +638,6 @@ def import_records(env, st, records):
             counts[name] = n
     if counts.get("origins"):
         rt.notify_waiters(st)
+    if counts:  # B18: open observer feeds stream what a peer learned too
+        rt.notify_waiters(None, os.path.join(st.root, "light-waiters"))
     return counts
