@@ -5,7 +5,7 @@
   },
   "display_information": {
     "name": "Dotfiles Slack",
-    "description": "Personal user-token app for the dotfiles slack skill: DMs, channel posts, thread replies and reactions as me."
+    "description": "Personal user-token app for the dotfiles slack skill: read, search, DM, post, thread replies, reactions and edits as me."
   },
   "oauth_config": {
     "scopes": {
@@ -17,7 +17,13 @@
         "users:read",
         "users:read.email",
         "channels:read",
-        "groups:read"
+        "groups:read",
+        "channels:history",
+        "groups:history",
+        "im:history",
+        "mpim:history",
+        "search:read",
+        "files:read"
       ]
     }
   },

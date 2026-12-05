@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# slack: DM people, post in channels, reply in threads and react, as the user,
-# through the Slack Web API with a user token (xoxp-). The token is
+# slack: read and search Slack, DM people, post in channels, reply in threads,
+# react, and edit or delete your own messages, as the user, through the Slack Web API with a user token (xoxp-). The token is
 # SLACK_USER_TOKEN, taken from the environment or else read from the dotfiles
 # root .env. How agents use it: SKILL.md beside this file. Runs on bash 3.2.
 set -euo pipefail
@@ -8,16 +8,22 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 usage:
+  slack read   <#channel|user|permalink> [-n N]   last N messages (default 20); a
+                                                  permalink or "<target> <ts>" reads that thread
+  slack search <query> [-n N]                     Slack search syntax (from:@x in:#y after:2026-12-01)
+  slack file   <url_private> [<dest>]             download an attached file (default: ./name)
   slack dm    <user>[,<user>...] <text|->       DM (several users: group DM)
   slack post  <channel> <text|->                new message in a channel
   slack reply <permalink> <text|-> [--broadcast]
-  slack reply <channel> <ts> <text|-> [--broadcast]
+  slack reply <#channel|user> <ts> <text|-> [--broadcast]
   slack react <permalink> <emoji>
-  slack react <channel> <ts> <emoji>
+  slack react <#channel|user> <ts> <emoji>
+  slack edit  <permalink> <text|->              replace the text of your own message
+  slack delete <permalink>                       delete your own message
   slack user  [<user>]                          print a user's ID and names (default: you)
 
 <user>     @handle, display name, full name, email, or U... ID
-<channel>  #name or C.../G.../D... ID
+<channel>  #name or C.../G.../D... ID (read: #name is a channel, anything else a DM)
 <text>     Slack mrkdwn; "-" reads it from stdin
 --dry-run  resolve names, print what would be sent, send nothing
 --broadcast  also show the thread reply in the channel
@@ -36,14 +42,17 @@ fi
 
 dry_run=0
 broadcast=0
+count=20
 args=()
-for a in "$@"; do
-  case "$a" in
+while [ $# -gt 0 ]; do
+  case "$1" in
     --dry-run) dry_run=1 ;;
     --broadcast) broadcast=1 ;;
+    -n) [[ ${2:-} =~ ^[0-9]+$ ]] || die "-n needs a number"; count=$2; shift ;;
     -h|--help) usage; exit 0 ;;
-    *) args+=("$a") ;;
+    *) args+=("$1") ;;
   esac
+  shift
 done
 set -- ${args[@]+"${args[@]}"}
 [ $# -ge 1 ] || { usage >&2; exit 2; }
@@ -137,7 +146,7 @@ target() {
     used=1
   else
     [ $# -ge 2 ] || die "expected a permalink, or a channel and a ts"
-    channel=$(resolve_channel "$1") || exit 1
+    channel=$(conversation "$1") || exit 1
     ts=$2
     [[ $ts =~ ^[0-9]+\.[0-9]+$ ]] || die "'$ts' is not a message ts (like 1733400000.123456)"
     thread_root=$ts
@@ -150,6 +159,34 @@ read_text() {
   if [ "$t" = - ]; then t=$(cat); fi
   [ -n "$t" ] || die "empty message"
   printf '%s' "$t"
+}
+
+# conversation TARGET: channel ID for #name or an ID, else the DM with a user.
+conversation() {
+  local out
+  if [[ $1 == \#* || $1 =~ ^[CGD][A-Z0-9]{6,}$ ]]; then resolve_channel "$1"; return; fi
+  out=$(resolve_user "$1") || exit 1
+  out=$(api conversations.open "users=$out") || exit 1
+  jq -r .channel.id <<<"$out"
+}
+
+# render: messages JSON array (oldest first) on stdin, one block per message:
+# "MM-DD HH:MM <ts> @name: text", with user mentions, files and reply counts.
+render() {
+  local msgs ids id info names='{}'
+  msgs=$(cat)
+  ids=$(jq -r '[.[] | .user // empty, (.text // "" | scan("<@([UW][A-Z0-9]+)") | .[0])] | unique | .[]' <<<"$msgs")
+  for id in $ids; do
+    info=$(call users.info "user=$id") || exit 1
+    names=$(jq --arg id "$id" --argjson u "$info" \
+      '.[$id] = ($u.user | (.profile.display_name | select(. != "")) // .name // $id)' <<<"$names")
+  done
+  jq -r --argjson names "$names" '.[] |
+    (.ts | tonumber | floor | strflocaltime("%m-%d %H:%M")) + " " + .ts + " @"
+    + (if .user then ($names[.user] // .user) else (.username // .bot_profile.name // "bot") end) + ": "
+    + ((.text // "") | gsub("<@(?<u>[UW][A-Z0-9]+)(\\|[^>]*)?>"; "@" + ($names[.u] // .u)) | gsub("\n"; "\n    "))
+    + (if (.files // []) | length > 0 then "\n    [files: " + ([.files[] | (.name // "?") + " " + (.url_private // "")] | join(", ")) + "]" else "" end)
+    + (if (.reply_count // 0) > 0 then " [" + (.reply_count | tostring) + " replies]" else "" end)' <<<"$msgs"
 }
 
 # send CHANNEL TEXT [THREAD_TS]: posts and prints the permalink.
@@ -173,6 +210,60 @@ cmd=$1; shift
   die "SLACK_USER_TOKEN is not set; add it to $root/.env (setup: $here/SKILL.md)"
 
 case "$cmd" in
+  read)
+    if [[ ${1:-} =~ ^https?:// ]] || [ $# -eq 2 ]; then
+      if [[ ${1:-} =~ ^https?:// ]]; then target "$@"; else
+        channel=$(conversation "$1") || exit 1
+        [[ $2 =~ ^[0-9]+\.[0-9]+$ ]] || die "'$2' is not a message ts (like 1733400000.123456)"
+        thread_root=$2
+      fi
+      out=$(api conversations.replies "channel=$channel" "ts=$thread_root" limit=200) || exit 1
+      echo "# thread $thread_root in $channel"
+      jq '.messages' <<<"$out" | render
+    else
+      [ $# -eq 1 ] || { usage >&2; exit 2; }
+      channel=$(conversation "$1") || exit 1
+      out=$(api conversations.history "channel=$channel" "limit=$count") || exit 1
+      echo "# $channel, last $count, oldest first; reply or react with: <channel> <ts>"
+      jq '.messages | reverse' <<<"$out" | render
+    fi
+    ;;
+  search)
+    [ $# -eq 1 ] || { usage >&2; exit 2; }
+    out=$(api search.messages "query=$1" "count=$count" sort=timestamp) || exit 1
+    jq -r '.messages.matches[] |
+      (.ts | tonumber | floor | strflocaltime("%m-%d %H:%M")) + " "
+      + (if .channel.is_im then "DM" else "#" + (.channel.name // .channel.id) end)
+      + " @" + (.username // .user // "?") + ": "
+      + ((.text // "") | gsub("\n"; " ") | .[0:300]) + "\n    " + .permalink' <<<"$out"
+    ;;
+  file)
+    [ $# -ge 1 ] && [ $# -le 2 ] || { usage >&2; exit 2; }
+    [[ $1 =~ ^https://files\.slack\.com/ ]] || die "expected a https://files.slack.com/... url_private"
+    dest=${2:-./$(basename "${1%%\?*}")}
+    curl -sSfL --max-time 120 \
+      -K <(printf 'header = "Authorization: Bearer %s"\n' "$SLACK_USER_TOKEN") \
+      -o "$dest" "$1" || die "download failed"
+    if head -c 15 "$dest" | grep -qi '<!doctype html'; then
+      rm -f "$dest"; die "got a login page, not the file (the token needs files:read)"
+    fi
+    echo "$dest"
+    ;;
+  edit)
+    [ $# -eq 2 ] || { usage >&2; exit 2; }
+    target "$1"
+    text=$(read_text "$2") || exit 1
+    if [ "$dry_run" = 1 ]; then echo "dry run: chat.update channel=$channel ts=$ts"; exit 0; fi
+    api chat.update "channel=$channel" "ts=$ts" "text=$text" >/dev/null
+    echo "edited $1"
+    ;;
+  delete)
+    [ $# -eq 1 ] || { usage >&2; exit 2; }
+    target "$1"
+    if [ "$dry_run" = 1 ]; then echo "dry run: chat.delete channel=$channel ts=$ts"; exit 0; fi
+    api chat.delete "channel=$channel" "ts=$ts" >/dev/null
+    echo "deleted $1"
+    ;;
   dm)
     [ $# -eq 2 ] || { usage >&2; exit 2; }
     text=$(read_text "$2") || exit 1
