@@ -17,6 +17,15 @@ the target and hands them to the hook; only the hook interprets them.
 Not a script: rwthreads.py injects `rt`.
 
 Storage: authority/subscriptions/<subscription_id>.json (0600).
+
+Peer topology (B15, D29): the same records live in peer/subscriptions/ with
+`after_cursor` (an opaque cursor) in place of the integer `after`, and every
+way a record ends writes a tombstone to peer/subscription-tombstones/
+instead of only deleting: a claim (`<sid>--claimed--<event_id>`), an
+unsubscribe (`<sid>--unsubscribed`) or an expiry (`<sid>--expired`). Records
+and tombstones replicate to peers only (peer_store kinds) and a tombstone
+beats its record everywhere. Only the winning owner claims, in the lock of
+the commit that matched; imported events never claim.
 """
 
 from __future__ import annotations
@@ -29,6 +38,7 @@ import uuid
 from typing import Any
 
 rt: Any = None  # rwthreads
+ps: Any = None  # peer_store
 
 SCHEMA = "thread-mirror-v2/subscription"
 VERSION = 1
@@ -44,23 +54,28 @@ AUTH_SCHEMES = ("bearer", "hmac")
 HEADER_TOKEN = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")  # RFC 7230 token
 
 SUBSCRIBE_USAGE = ("subscribe <id>|--all --until <status>[,<status>...] --url-file <file>|-\n"
-                   "       [--tag <opaque>] [--ttl <seconds>] [--after <sequence>]")
+                   "       [--tag <opaque>] [--ttl <seconds>] [--after <sequence|cursor>]")
 UNSUBSCRIBE_USAGE = "unsubscribe <subscription-id>"
 
 
 def sub_dir(env):
-    return env.p("authority", "subscriptions")
+    return os.path.join(env.authority_dir(), "subscriptions")
 
 
 def sub_path(env, sid):
     return os.path.join(sub_dir(env), sid + ".json")
 
 
+def tomb_dir(env):
+    return os.path.join(env.authority_dir(), "subscription-tombstones")
+
+
 def _valid(rec):
     return (isinstance(rec, dict) and rec.get("schema") == SCHEMA
             and isinstance(rec.get("subscription_id"), str)
             and isinstance(rec.get("statuses"), list)
-            and isinstance(rec.get("after"), int) and not isinstance(rec.get("after"), bool)
+            and ((isinstance(rec.get("after"), int) and not isinstance(rec.get("after"), bool))
+                 or (rec.get("after") is None and isinstance(rec.get("after_cursor"), str)))
             and isinstance(rec.get("target"), str) and rec.get("target")
             and (rec.get("thread_id") is None or isinstance(rec.get("thread_id"), str))
             and (rec.get("tag") is None or isinstance(rec.get("tag"), str))
@@ -93,11 +108,135 @@ def _prune_expired(env, now):
         if not _valid(rec):
             continue  # not ours to judge; also not counted
         if _expired(rec, now):
+            if env.topology == "peer":
+                write_tombstone(env, rec, "expired")
             with contextlib.suppress(OSError):
                 os.unlink(path)
         else:
             live += 1
+    if env.topology == "peer":
+        prune_tombstones(env, now)
     return live
+
+
+# ---------------------------------------------------------------------------
+# peer topology: tombstones and replication helpers (B15, D29)
+# ---------------------------------------------------------------------------
+
+_TOMB_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r"--(?:claimed--[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|unsubscribed|expired)$")
+TOMBSTONE_KEEP_SECONDS = 86400  # beyond the record's own expiry
+
+
+def tombstone_id(sid, reason, event_id=None):
+    return "%s--claimed--%s" % (sid, event_id) if reason == "claimed" else "%s--%s" % (sid, reason)
+
+
+def write_tombstone(env, rec, reason, event_id=None):
+    """Record that subscription `rec` ended (the caller holds the lock).
+    Never carries the target or the secret."""
+    tid = tombstone_id(rec["subscription_id"], reason, event_id)
+    path = os.path.join(tomb_dir(env), tid + ".json")
+    if os.path.exists(path):
+        return tid
+    exp = rt.parse_iso(rec.get("expires_at")) or rt.now_ts()
+    rt.write_private_json(path, {
+        "tombstone_id": tid, "subscription_id": rec["subscription_id"], "reason": reason,
+        "event_id": event_id, "at": rt.iso(rt.now_ts()), "owner_host_id": ps.self_id(env),
+        "prune_after": rt.iso(max(exp, rt.now_ts()) + TOMBSTONE_KEEP_SECONDS)})
+    return tid
+
+
+def _tomb_names(env):
+    try:
+        return sorted(n[:-5] for n in os.listdir(tomb_dir(env))
+                      if n.endswith(".json") and not n.startswith(".") and _TOMB_RE.match(n[:-5]))
+    except OSError:
+        return []
+
+
+def dead_sids(env):
+    return {t[:36] for t in _tomb_names(env)}
+
+
+def prune_tombstones(env, now):
+    for tid in _tomb_names(env):
+        path = os.path.join(tomb_dir(env), tid + ".json")
+        rec = rt.read_json(path)
+        t = rt.parse_iso(rec.get("prune_after")) if isinstance(rec, dict) else None
+        if t is not None and t < now:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+
+
+def peer_tombstone_ids(env):
+    return _tomb_names(env)
+
+
+def peer_tombstones(env):
+    out = []
+    for tid in _tomb_names(env):
+        rec = rt.read_json(os.path.join(tomb_dir(env), tid + ".json"))
+        if isinstance(rec, dict) and rec.get("tombstone_id") == tid:
+            out.append(rec)
+    return out
+
+
+def peer_import_tombstones(env, records):
+    n = 0
+    for rec in records:
+        if not (isinstance(rec, dict) and isinstance(rec.get("tombstone_id"), str)
+                and _TOMB_RE.match(rec["tombstone_id"])
+                and rec.get("subscription_id") == rec["tombstone_id"][:36]):
+            continue
+        path = os.path.join(tomb_dir(env), rec["tombstone_id"] + ".json")
+        if not os.path.exists(path):
+            clean = {k: rec.get(k) for k in ("tombstone_id", "subscription_id", "reason", "event_id",
+                                             "at", "owner_host_id", "prune_after")}
+            rt.write_private_json(path, clean)
+            n += 1
+        with contextlib.suppress(OSError):
+            os.unlink(sub_path(env, rec["subscription_id"]))  # a tombstone beats its record
+    return n
+
+
+def peer_sub_ids(env):
+    dead = dead_sids(env)
+    out = []
+    for n in _names(env):
+        if n[:-5] not in dead and _valid(rt.read_json(os.path.join(sub_dir(env), n))):
+            out.append(n[:-5])
+    return out
+
+
+def peer_sub_export(env, skip):
+    """Registrations (with target and secret) the remote lacks. Peers only."""
+    dead = dead_sids(env)
+    out = []
+    for n in _names(env):
+        sid = n[:-5]
+        if sid in skip or sid in dead:
+            continue
+        rec = rt.read_json(os.path.join(sub_dir(env), n))
+        if _valid(rec):
+            out.append(rec)
+    return out
+
+
+def peer_import_subs(env, records):
+    dead = dead_sids(env)
+    now = rt.now_ts()
+    n = 0
+    for rec in records:
+        if not _valid(rec) or rt.norm_uuid(rec["subscription_id"]) != rec["subscription_id"]:
+            continue
+        sid = rec["subscription_id"]
+        if sid in dead or _expired(rec, now) or os.path.exists(sub_path(env, sid)):
+            continue
+        rt.write_private_json(sub_path(env, sid), rec)
+        n += 1
+    return n
 
 
 def claim_locked(env, st, event):
@@ -115,6 +254,9 @@ def claim_locked(env, st, event):
         tid, status, seq = event.get("thread_id"), event.get("status"), event.get("sequence")
         if not isinstance(seq, int) or isinstance(seq, bool):
             return []
+        peer = env.topology == "peer"
+        dead = dead_sids(env) if peer else set()
+        origin = event.get("origin_host_id")
         claimed = []
         for n in names:
             try:
@@ -122,17 +264,33 @@ def claim_locked(env, st, event):
                 rec = rt.read_json(path)
                 if not _valid(rec):
                     continue
+                if peer and rec["subscription_id"] in dead:
+                    os.unlink(path)  # a tombstone beats its record
+                    continue
                 if _expired(rec, now):
+                    if peer:
+                        write_tombstone(env, rec, "expired")
                     os.unlink(path)
                     continue
                 if rec["thread_id"] is not None and rec["thread_id"] != tid:
                     continue
-                if status not in rec["statuses"] or seq <= rec["after"]:
+                if peer:
+                    # B15: only the origin of the event (the winning owner,
+                    # committing it) claims; later than the record's cursor.
+                    after = ps.decode_cursor(rec.get("after_cursor")) or {}
+                    if origin != ps.self_id(env) or seq <= after.get(origin, 0):
+                        continue
+                    if status not in rec["statuses"]:
+                        continue
+                    write_tombstone(env, rec, "claimed", event.get("event_id"))
+                elif status not in rec["statuses"] or seq <= rec["after"]:
                     continue
                 os.unlink(path)  # fires once; if this fails, do not deliver
                 claimed.append((rec.get("created_at") or "", rec["subscription_id"], rec))
             except Exception:  # noqa: BLE001
                 continue
+        if peer and claimed:
+            ps.kick(env, "subscription")
         claimed.sort(key=lambda c: (c[0], c[1]))
         for _c, _i, rec in claimed:
             entry = {"subscription_id": rec["subscription_id"], "target": rec["target"],
@@ -173,8 +331,9 @@ def parse_target(raw):
     return text
 
 
-def parse_subscribe(args):
-    """-> dict or None (usage)."""
+def parse_subscribe(args, peer=False):
+    """-> dict or None (usage). In the peer topology --after is an opaque
+    cursor (a decimal is refused, B10); otherwise a decimal sequence."""
     p = {"tid": None, "all": False, "until": None, "url_file": None, "tag": None,
          "ttl": DEFAULT_TTL, "after": None}
     seen = set()
@@ -215,6 +374,10 @@ def parse_subscribe(args):
                         return None
                     p["ttl"] = int(v)
                     if p["ttl"] < 1 or p["ttl"] > MAX_TTL:
+                        return None
+                elif peer:
+                    p["after"] = ps.decode_cursor(v)
+                    if p["after"] is None:
                         return None
                 else:
                     if not v.isdigit() or not v.isascii():
@@ -336,8 +499,74 @@ def _relay_remote_args(args):
     return out
 
 
+def _subscribe_peer(env, args, p, cfg):
+    """B12/B15: route to the winning owner, then register under the local
+    peer lock (the same atomic check as a one-shot `watch --until`)."""
+    if p["tid"] is not None:
+        routed = rt.peer_sync.route_thread_mutation(
+            env, p["tid"], ["subscribe"] + _relay_remote_args(args), stdin_text=_cfg_text(cfg))
+        if routed is not None:
+            return routed
+    if env.hook_argv is None:
+        rt.err("subscriptions need thread_mirroring.on_status")
+        return rt.EX_MODE
+    st = rt.Store(env)
+    now = rt.now_ts()
+    tid, until, after = p["tid"], p["until"], p["after"]
+    result = None
+    with st.lock():
+        t = None
+        if tid is not None:
+            t = st.load_thread(tid)
+            if t is None:
+                rt.err("unknown thread %s" % tid)
+                return rt.EX_UNKNOWN_THREAD
+        meta = st.meta()
+        head = ps.read_origins(st)
+        if t is not None:
+            if after is not None:
+                if ps.cursor_expired(meta, after):
+                    sys.stdout.write(rt.jdump({"record": "cursor_expired", "after": ps.encode_cursor(after),
+                                               "first_by_origin": meta.get("first_by_origin") or {},
+                                               "cursor": ps.encode_cursor(head)}) + "\n")
+                    return rt.EX_EXPIRED
+                for ev, cur in rt.peer_watch.events_after(st, after):
+                    if ev.get("thread_id") == tid and ev.get("status") in until:
+                        result = {"result": "matched", "event": ev, "cursor": cur}
+                        break
+            elif t.get("status") in until:
+                ev = st.find_event(t.get("status_event_sequence"), t.get("status_event_origin")) \
+                    or rt.snapshot_of(t)
+                result = {"result": "matched", "event": ev, "cursor": ps.encode_cursor(head)}
+        if result is None:
+            live = _prune_expired(env, now)
+            if live >= MAX_LIVE:
+                rt.err("too many live subscriptions (%d)" % MAX_LIVE)
+                return rt.EX_FAIL
+            sid = str(uuid.uuid4())
+            # Wait beyond the journal head, or beyond a cursor that is ahead of it.
+            baseline = ps.encode_cursor(ps.merge_max(head, after or {}))
+            expires = rt.iso(now + p["ttl"])
+            rec = {"schema": SCHEMA, "version": VERSION, "subscription_id": sid,
+                   "thread_id": tid, "statuses": until, "after": None, "after_cursor": baseline,
+                   "target": cfg["target"], "tag": p["tag"], "created_at": rt.iso(now),
+                   "expires_at": expires, "owner_host_id": t.get("owner_host_id") if t else None}
+            if cfg["secret"] is not None:
+                rec["auth"] = cfg["auth"]
+                if cfg["header"] is not None:
+                    rec["header"] = cfg["header"]
+                rec["secret"] = cfg["secret"]
+            rt.write_private_json(sub_path(env, sid), rec)
+            ps.kick(env, "subscription")
+            result = {"result": "armed", "subscription_id": sid, "thread_id": tid,
+                      "statuses": until, "cursor": baseline, "expires_at": expires}
+    sys.stdout.write(rt.jdump(result) + "\n")
+    return 0
+
+
 def cmd_subscribe(env, args):
-    p = parse_subscribe(args)
+    peer = env.topology == "peer"
+    p = parse_subscribe(args, peer)
     if p is None:
         return rt.usage_error(SUBSCRIBE_USAGE)
     cfg, problem = _read_url_file(p["url_file"])
@@ -345,6 +574,8 @@ def cmd_subscribe(env, args):
         rt.err(problem)
         return rt.EX_USAGE
     target = cfg["target"]
+    if peer:
+        return _subscribe_peer(env, args, p, cfg)
     if not env.is_authority():
         rc, out, errtext = rt.capture_remote(
             env, ["subscribe"] + _relay_remote_args(args), stdin_text=_cfg_text(cfg))
@@ -410,9 +641,43 @@ def cmd_subscribe(env, args):
     return 0
 
 
+def _unsubscribe_peer(env, sid):
+    """B12/B15: the registration's owner withdraws it; if that owner cannot
+    be reached the tombstone is written here (it replicates on contact)."""
+    st = rt.Store(env)
+    with st.lock():
+        rec = rt.read_json(sub_path(env, sid))
+        if not _valid(rec):
+            if sid in dead_sids(env):
+                return 0, False, False  # already withdrawn: idempotent
+            return rt.EX_UNKNOWN_THREAD, True, False
+        owner = rec.get("owner_host_id")
+    if owner is not None and owner != ps.self_id(env) and not env.peer_call:
+        alias = env.peer().alias_of(owner)
+        if alias is not None:
+            rc = rt.peer_sync.relay_mutation(env, alias, ["unsubscribe", sid])
+            if rc is not None:
+                return rc, False, True  # the owner printed the answer
+    with st.lock():
+        rec = rt.read_json(sub_path(env, sid))
+        if _valid(rec):
+            write_tombstone(env, rec, "unsubscribed")
+            with contextlib.suppress(OSError):
+                os.unlink(sub_path(env, sid))
+            ps.kick(env, "subscription")
+    return 0, False, False
+
+
 def cmd_unsubscribe(env, args):
     if len(args) != 1 or rt.norm_uuid(args[0]) is None:
         return rt.usage_error(UNSUBSCRIBE_USAGE)
+    if env.topology == "peer":
+        rc, unknown, printed = _unsubscribe_peer(env, rt.norm_uuid(args[0]))
+        if unknown:
+            rt.err("unknown subscription %s" % rt.norm_uuid(args[0]))
+        elif rc == 0 and not printed:
+            sys.stdout.write("unsubscribed %s\n" % rt.norm_uuid(args[0]))
+        return rc
     if not env.is_authority():
         return rt.relay_remote(env, ["unsubscribe"] + args)
     sid = rt.norm_uuid(args[0])

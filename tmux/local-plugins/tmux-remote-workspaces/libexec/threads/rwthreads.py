@@ -103,6 +103,11 @@ import mirror_transport  # noqa: E402
 import mirror_conv  # noqa: E402
 import mirror_loop  # noqa: E402
 import subscriptions  # noqa: E402
+import peer_config  # noqa: E402
+import peer_store  # noqa: E402
+import peer_watch  # noqa: E402
+import peer_sync  # noqa: E402
+import peer_cli  # noqa: E402
 
 
 class _Self:
@@ -141,6 +146,20 @@ def _bind_siblings():
     mirror_loop.msrc = mirror_source
     mirror_loop.mr = mirror_rules
     subscriptions.rt = me
+    peer_config.rt = me
+    peer_store.rt = me
+    peer_store.pc = peer_config
+    peer_watch.rt = me
+    peer_watch.ps = peer_store
+    peer_sync.rt = me
+    peer_sync.ps = peer_store
+    peer_sync.pc = peer_config
+    peer_sync.pw = peer_watch
+    peer_cli.rt = me
+    peer_cli.ps = peer_store
+    peer_cli.psy = peer_sync
+    peer_cli.pc = peer_config
+    subscriptions.ps = peer_store
 
 
 def jdump(obj):
@@ -364,6 +383,10 @@ class Env:
         self.mode_source = "override" if self.mode_override else "config"
         a = self.tm.get("authority")
         self.authority = a if isinstance(a, str) and a else "mini"
+        # B1: "peer" selects the peer topology; anything else is authority.
+        self.topology = "peer" if self.tm.get("topology") == "peer" else "authority"
+        self.peer_call = False  # set by main() for a `--peer-call <fp>` request
+        self._peer = None
         rd = self.tm.get("recent_days")
         self.recent_days = rd if isinstance(rd, (int, float)) and not isinstance(rd, bool) and rd > 0 else 30
         # I11: a non-empty array of strings, or null; anything else disables.
@@ -424,6 +447,9 @@ class Env:
         written."""
         if self._host:
             return self._host
+        if self.topology == "peer":
+            self._host = self.peer().host_alias()  # B7: a peer's host is its alias
+            return self._host
         h = os.environ.get("RW_THREADS_HOST", "")
         if HOST_RE.match(h):
             self._host = h
@@ -456,7 +482,27 @@ class Env:
         write_atomic(path, (alias + "\n").encode("ascii"))
 
     def is_authority(self):
+        if self.topology == "peer":
+            return self.peer().role == "peer"  # B7: each peer is its own authority
         return self.host() == self.authority
+
+    # --- B4-B7 peer topology ----------------------------------------------
+    def peer(self):
+        """The roster and identity of this host (peer_config.PeerConfig)."""
+        if self._peer is None:
+            self._peer = peer_config.PeerConfig(self)
+        return self._peer
+
+    def reads_local(self):
+        """True when list/show/watch read this host's own store: the
+        authority itself, or any configured peer or observer."""
+        if self.topology == "peer":
+            return self.peer().role in ("peer", "observer")
+        return self.is_authority()
+
+    def authority_dir(self):
+        """The store directory: `authority/`, or `peer/` (B3, I36)."""
+        return self.p("peer" if self.topology == "peer" else "authority")
 
     # --- I2 paths ---------------------------------------------------------
     def p(self, *parts):
@@ -525,13 +571,13 @@ class Env:
         )
 
     def archive_seed_path(self, host):
-        return self.p("authority", "archive-seeds", _safe_component(host, HOST_RE) + ".json")
+        return os.path.join(self.authority_dir(), "archive-seeds", _safe_component(host, HOST_RE) + ".json")
 
     def laptop_host_path(self):
-        return self.p("authority", "hosts", "laptop.json")
+        return os.path.join(self.authority_dir(), "hosts", "laptop.json")
 
     def mirror_index_dir(self):
-        return self.p("authority", "mirror-index")
+        return os.path.join(self.authority_dir(), "mirror-index")
 
     def mirror_index_path(self, kind, key):
         if kind == "root":
@@ -586,7 +632,7 @@ class Store:
 
     def __init__(self, env):
         self.env = env
-        self.root = env.p("authority")
+        self.root = env.authority_dir()
         self.threads = os.path.join(self.root, "threads")
         self.bindings = os.path.join(self.root, "bindings")
         self.locks = os.path.join(self.root, "worktree-locks")
@@ -602,10 +648,20 @@ class Store:
         self.rejected = os.path.join(self.root, "rejected.jsonl")
         self.lock_path = os.path.join(self.root, "lock")
         self.hook_log = os.path.join(self.hooks, "hook.log")
+        # B9, B10, B11 (peer topology only): replicated root claims, the
+        # per-origin event positions, the claim history and the replication
+        # kick files a peer loop reacts to.
+        self.root_claims = os.path.join(self.root, "root-claims")
+        self.origins_path = os.path.join(self.root, "origins.json")
+        self.claim_history = os.path.join(self.root, "claim-history.jsonl")
+        self.kicks = os.path.join(self.root, "kicks")
+        self.kick_waiters = os.path.join(self.root, "kick-waiters")
 
     def ensure(self):
         for d in (self.threads, self.bindings, self.locks, self.seen, self.waiters, self.hooks):
             ensure_dir(d)
+        if self.env.topology == "peer":
+            ensure_dir(self.root_claims)
 
     @contextlib.contextmanager
     def lock(self):
@@ -629,8 +685,12 @@ class Store:
 
     def save_thread(self, t):
         t["updated_at"] = iso(now_ts())
+        if self.env.topology == "peer":
+            peer_store.stamp_save(self.env, t)  # B8: rev + owner fields
         write_json_atomic(self.thread_path(t["thread_id"]), t)
         self.bump_control_revision()  # every thread-record change (D13)
+        if self.env.topology == "peer":
+            peer_store.kick(self.env, "thread")  # B11
 
     # --- control revision (D13) -------------------------------------------
     def control_revision(self):
@@ -700,8 +760,10 @@ class Store:
         finally:
             os.close(fd)
 
-    def find_event(self, seq):
-        """The committed event with this sequence, or None (pruned)."""
+    def find_event(self, seq, origin=None):
+        """The committed event with this sequence, or None (pruned). In the
+        peer topology `sequence` is the origin's, so `origin` (an
+        origin_host_id) names whose event is meant."""
         if not isinstance(seq, int):
             return None
         try:
@@ -718,7 +780,8 @@ class Store:
                 end = len(data)
             try:
                 ev = json.loads(data[start:end].decode("utf-8", "replace"))
-                if isinstance(ev, dict) and ev.get("sequence") == seq:
+                if isinstance(ev, dict) and ev.get("sequence") == seq and (
+                        origin is None or ev.get("origin_host_id") == origin):
                     return ev
             except ValueError:
                 pass
@@ -733,6 +796,8 @@ class Store:
         """Take or refresh this thread's writer lock on its root. A lock
         held by another thread is never taken over; the thread keeps
         `worktree_lock: null` (no expiry into a second writer)."""
+        if self.env.topology == "peer":
+            return peer_store.sync_root_claim(self.env, self, thread)  # B9
         rid = thread.get("root_id")
         if not rid:
             thread["worktree_lock"] = None
@@ -757,6 +822,8 @@ class Store:
     def release_worktree_lock(self, thread, rid):
         if not rid:
             return
+        if self.env.topology == "peer":
+            return peer_store.release_root_claim(self.env, self, thread, rid)
         held = read_json(self.lock_file(rid))
         if isinstance(held, dict) and held.get("thread_id") == thread["thread_id"]:
             with contextlib.suppress(OSError):
@@ -857,6 +924,8 @@ def ingest_locked(env, st, rec):
         return reject("bad_session_id")
     if not isinstance(host, str) or not HOST_RE.match(host):
         return reject("bad_host")
+    if env.topology == "peer":
+        host = env.host()  # B7: a peer's taps always publish as this host
     if kind == "status" and status not in STATUSES:
         return reject("bad_status")
     cond = rec.get("only_if_status")
@@ -877,22 +946,29 @@ def ingest_locked(env, st, rec):
         btid = st.read_binding(bkey)
         thread = st.load_thread(btid) if btid else None
     created = False
+    peer = env.topology == "peer"
     if thread is None:
-        thread = new_thread(provider, host, root, ts)
+        thread = new_thread(provider, env.host() if peer else host, root, ts)
+        if peer:
+            peer_store.stamp_new_thread(env, thread)  # B8: owner_host_id, rev
         created = True
+    elif peer and not peer_store.owns(env, thread):
+        # B7/B8: only the winning owner commits; a bind of a known session
+        # from a non-owner never takes over (no shadow takeover on peers).
+        return reject("not_owner", thread)
 
     # 3. epoch check (status events only; a creating event is the controller's).
     if kind == "status" and not created:
         ep = rec.get("control_epoch")
         if ep is not None and (not _is_int(ep) or ep != thread["control_epoch"]):
             return reject("stale_epoch", thread)
-        if host != thread["controller"]:
+        if not peer and host != thread["controller"]:
             return reject("not_controller", thread)
 
     # 4. shadow observed takeover: a bind from another host means the legacy
     # handoff moved the session (control mode will never do this).
     takeover = False
-    if kind == "bind" and not created and host != thread["controller"]:
+    if kind == "bind" and not created and not peer and host != thread["controller"]:
         thread["control_epoch"] += 1
         thread["controller"] = host
         takeover = True
@@ -957,10 +1033,17 @@ def ingest_locked(env, st, rec):
         "message": message,
         "message_truncated": bool(truncated),
     }
+    if peer:
+        # B10: this host is the origin of the events it commits.
+        event["origin_host_id"] = env.peer().self_id
+        event["origin_sequence"] = seq
+        thread["status_event_origin"] = event["origin_host_id"]
     # Meta first: a crash between the two leaves a gap, never a reused sequence.
     meta["next_sequence"] = seq + 1
     st.save_meta(meta)
     st.journal_append(event)
+    if peer:
+        peer_store.note_origin(st, event["origin_host_id"], seq)
     thread["status"] = status
     thread["status_sequence"] = event["thread_status_sequence"]
     thread["status_event_sequence"] = seq
@@ -984,6 +1067,10 @@ def ingest_one(env, rec):
         # subscribe can never fall between a status check and this event.
         if event is not None and env.hook_argv is not None:
             subs = subscriptions.claim_locked(env, st, event)
+        if event is not None and env.topology == "peer":
+            # B10/B15: the hook payload (and so each webhook body) carries the
+            # serving peer's cursor, computed in the commit's own lock.
+            event = dict(event, cursor=peer_store.head_cursor(st))
     if event is not None:
         notify_waiters(st)
         start_hook(env, st, event, subs)
@@ -995,6 +1082,7 @@ def prune_locked(env, st, meta, keep_seconds):
     cutoff = now_ts() - keep_seconds
     kept = []
     first = None
+    first_by_origin = {}
     try:
         with open(st.journal, "rb") as f:
             for line in f:
@@ -1007,10 +1095,19 @@ def prune_locked(env, st, meta, keep_seconds):
                     kept.append(line if line.endswith(b"\n") else line + b"\n")
                     if first is None:
                         first = ev["sequence"]
+                    o = ev.get("origin_host_id")
+                    if isinstance(o, str) and o not in first_by_origin and _is_int(ev.get("sequence")):
+                        first_by_origin[o] = ev["sequence"]
     except OSError:
         pass
     if os.path.exists(st.journal) or kept:
         write_atomic(st.journal, b"".join(kept))
+    if env.topology == "peer":
+        # B10: a cursor older than an origin's first kept event has expired;
+        # an origin with nothing kept starts after its last known sequence.
+        for o, top in peer_store.read_origins(st).items():
+            first_by_origin.setdefault(o, top + 1)
+        meta["first_by_origin"] = first_by_origin
     meta["first_sequence"] = first if first is not None else meta["next_sequence"]
     meta["last_pruned_at"] = now_ts()
     try:
@@ -1321,6 +1418,8 @@ def print_show(obj, as_json):
         return
     sys.stdout.write("thread: %s\nstatus: %s\nsource: %s (%s)\n" % (
         obj["thread_id"], obj["status"], obj["source"], "fresh" if obj["fresh"] else "stale"))
+    if obj.get("served_by"):
+        sys.stdout.write("served_by: %s%s\n" % (obj["served_by"], " (observer)" if obj.get("observer") else ""))
     if obj["message"] is not None:
         sys.stdout.write("\n" + obj["message"] + ("\n" if not obj["message"].endswith("\n") else ""))
         if obj["message_truncated"]:
@@ -1343,15 +1442,18 @@ def cmd_show(env, args):
         return usage_error("show <id> [--json]")
     tid = norm_uuid(tid)
 
-    if env.is_authority():
+    if env.reads_local():
         st = Store(env)
         with st.lock():
             thread = st.load_thread(tid)
         if thread is None:
             err("unknown thread %s" % tid)
             return EX_UNKNOWN_THREAD
-        event = st.find_event(thread.get("status_event_sequence"))
+        event = st.find_event(thread.get("status_event_sequence"),
+                              thread.get("status_event_origin") if env.topology == "peer" else None)
         shown = compose_show(env, thread, event)
+        if env.topology == "peer":
+            peer_sync.decorate_read(env, shown, thread)  # B12: served_by, fresh
         if local:
             sys.stdout.write(jdump({"show": shown, "thread": thread, "event": event}) + "\n")
         else:
@@ -1724,12 +1826,14 @@ def cmd_process_spool(env):
 # ---------------------------------------------------------------------------
 
 
-def ssh_argv(env, command, keepalive=False):
+def ssh_argv(env, command, keepalive=False, dest=None):
+    """`dest` is the ssh destination alias; B7: peer code always names one,
+    the authority topology defaults to the configured authority."""
     argv = [os.environ.get("RW_SSH_BIN") or "ssh", "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=%d" % env.connect_timeout]
     if keepalive:
         argv += ["-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3"]
-    return argv + [env.authority, command]
+    return argv + [dest or env.authority, command]
 
 
 def remote_command(args):
@@ -1740,12 +1844,12 @@ def remote_command(args):
     return base + " threads" + "".join(" " + shlex.quote(a) for a in args)
 
 
-def capture_remote(env, args, stdin_text=None, timeout=None):
+def capture_remote(env, args, stdin_text=None, timeout=None, dest=None):
     """-> (rc, stdout, stderr); rc None on timeout/spawn failure, 255 when ssh
-    could not reach the authority."""
+    could not reach the authority (or `dest`, a peer alias)."""
     try:
         p = subprocess.run(
-            ssh_argv(env, remote_command(args)), input=(stdin_text or "").encode("utf-8"),
+            ssh_argv(env, remote_command(args), dest=dest), input=(stdin_text or "").encode("utf-8"),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             timeout=timeout or env.connect_timeout + 30,
         )
@@ -1754,11 +1858,12 @@ def capture_remote(env, args, stdin_text=None, timeout=None):
     return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
 
 
-def relay_remote(env, args, keepalive=False):
-    """Run the command on the authority with this process's stdio; its exit
-    code is ours. ssh's own 255 (unreachable) becomes exit 6."""
+def relay_remote(env, args, keepalive=False, dest=None):
+    """Run the command on the authority (or the peer `dest`) with this
+    process's stdio; its exit code is ours. ssh's own 255 (unreachable)
+    becomes exit 6."""
     try:
-        proc = subprocess.Popen(ssh_argv(env, remote_command(args), keepalive))
+        proc = subprocess.Popen(ssh_argv(env, remote_command(args), keepalive, dest=dest))
     except OSError as e:
         err("cannot run ssh: %s" % e)
         return EX_UNREACHABLE
@@ -1777,7 +1882,7 @@ def relay_remote(env, args, keepalive=False):
             proc.terminate()
         return 130
     if rc == 255:
-        err("authority %s unreachable" % env.authority)
+        err("%s %s unreachable" % ("peer" if dest else "authority", dest or env.authority))
         return EX_UNREACHABLE
     return rc
 
@@ -1923,7 +2028,7 @@ def watch_run(env, flt, after, until, out):
             waiter.close()
 
 
-def parse_watch(args):
+def parse_watch(args, peer=False):
     tid = after = tag = statuses = until = None
     i = 0
     try:
@@ -1933,9 +2038,14 @@ def parse_watch(args):
                 v = args[i + 1]
                 i += 2
                 if a == "--after":
-                    after = int(v)
-                    if after < 0:
-                        raise ValueError
+                    if peer:  # B10: only an opaque cursor; decimals are authority-only
+                        after = peer_store.decode_cursor(v)
+                        if after is None:
+                            raise ValueError
+                    else:
+                        after = int(v)
+                        if after < 0:
+                            raise ValueError
                 elif a == "--caller-tag":
                     tag = v
                 else:
@@ -1967,10 +2077,13 @@ WATCH_USAGE = ("watch [<id>] [--after <sequence>] [--caller-tag <tag>] [--status
 def cmd_watch(env, args):
     if args[:1] == ["--control"]:  # private duplex stream (D13); never public
         return control_plane.cmd_watch_control(env, args)
-    p = parse_watch(args)
+    peer = env.topology == "peer"
+    p = parse_watch(args, peer)
     if p is None:
         return usage_error(WATCH_USAGE)
     tid, after, tag, statuses, until = p
+    if peer:  # B10/B12: a peer streams its own merged journal with cursors
+        return peer_watch.watch_run(env, Filter(tid, tag, until or statuses), after, until, sys.stdout)
     if not env.is_authority():
         return relay_remote(env, ["watch"] + args, keepalive=True)
     return watch_run(env, Filter(tid, tag, until or statuses), after, until, sys.stdout)
@@ -2432,6 +2545,13 @@ commands:
       Confirm a first generation over the size cap; never takes control.
   list [--json] [--host <alias>] [--root <path>] [--status <status>]
       One row per thread, from the authority.
+  peer-init <alias>                       (peer topology)
+      Persist this host's immutable host ID from the roster entry <alias>.
+  peer-doctor [--json] [--local]          (peer topology)
+      Roster, identity and membership checks, and each peer's fingerprint.
+  peer-digest | peer-exchange | peer-sync [--peer <alias>]   (peer topology)
+      Anti-entropy: print this peer's digest, answer an exchange, or run
+      digest + exchange against every reachable peer.
   client [--tmux-server-pid <pid>]
       Internal: the laptop's control-stream client (spool flush, heartbeat,
       feed.json). Non-authority hosts only.
@@ -2471,6 +2591,8 @@ def cmd_whoami(env, args):
             return usage_error("whoami [--json]")
     info = {"host": env.host(), "authority": env.authority, "mode": env.mode,
             "is_authority": env.is_authority()}
+    if env.topology == "peer":
+        info.update(peer_config.whoami_fields(env))
     if as_json:
         sys.stdout.write(jdump(info) + "\n")
     else:
@@ -2611,7 +2733,12 @@ def cmd_pin(env, args, pinned):
     name = "pin" if pinned else "unpin"
     if len(args) != 1 or norm_uuid(args[0]) is None:
         return usage_error("%s <id>" % name)
-    if not env.is_authority():
+    if env.topology == "peer":
+        # B12: a thread mutation runs on the winning owner.
+        routed = peer_sync.route_thread_mutation(env, norm_uuid(args[0]), [name] + args)
+        if routed is not None:
+            return routed
+    elif not env.is_authority():
         return relay_remote(env, [name] + args)
     tid = norm_uuid(args[0])
     st = Store(env)
@@ -2668,10 +2795,15 @@ def main(argv):
     if argv[0] in ("-h", "--help", "help"):
         sys.stdout.write(USAGE)
         return 0
-    cmd, args = argv[0], argv[1:]
     # Exit through `finally` blocks (FIFO cleanup); relay_remote replaces these.
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda _s, _f: sys.exit(143))
+    if env.topology == "peer":
+        # B1-B6, B12: roster, identity, role refusals and peer-only commands.
+        done, rc, argv = peer_cli.pre_dispatch(env, argv)
+        if done:
+            return rc
+    cmd, args = argv[0], argv[1:]
     if cmd == "whoami":
         return cmd_whoami(env, args)
     if cmd == "watch":

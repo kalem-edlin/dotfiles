@@ -102,7 +102,7 @@ def base_dir(env, kind, key):
 
 def index_path(env, kind, key):
     sub = "roots" if kind == "root" else "conversations"
-    return env.p("authority", "mirror-index", sub, key + ".json")
+    return os.path.join(env.authority_dir(), "mirror-index", sub, key + ".json")
 
 
 def _kind(kind):
@@ -242,6 +242,10 @@ def authorize_locked(st, kind, record):
         rid = record.get("root_id")
         if thread.get("root_id") != rid:
             return "root_mismatch"
+        if st.env.topology == "peer":
+            # B8/B9: the winning thread claim and the winning root claim must
+            # both name this host (replaces the worktree lock file).
+            return rt.peer_store.authorize_claims(st, thread, record)
         if thread.get("worktree_lock") != rid:
             return "no_worktree_lock"
         held = rt.read_json(st.lock_file(rid))
@@ -249,6 +253,8 @@ def authorize_locked(st, kind, record):
                 and held.get("control_epoch") == thread["control_epoch"]):
             return "no_worktree_lock"
     else:
+        if st.env.topology == "peer" and not rt.peer_store.owns(st.env, thread):
+            return "not_owner"
         b = record.get("binding") or {}
         if not any(x.get("host") == b.get("host") and x.get("provider") == b.get("provider")
                    and x.get("session_id") == b.get("session_id") for x in thread.get("bindings", [])):
