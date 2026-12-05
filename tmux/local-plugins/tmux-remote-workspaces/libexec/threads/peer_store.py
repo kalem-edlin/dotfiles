@@ -166,6 +166,16 @@ def log_lost(st, kind, key, lost, winner):
     rt.ensure_dir(st.root)
     rt.append_line(st.claim_history, {"at": rt.iso(rt.now_ts()), "kind": kind, "id": key,
                                       "lost": lost, "winner": winner})
+    if lost.get("owner_host_id") == self_id(st.env):
+        # B23: this host lost a claim it held. peer_take.recover_lost (the loop's
+        # next pass, or peer-sync) stops the stale provider and preserves any
+        # unique content; here only a marker is left, since the lock is held.
+        with contextlib.suppress(OSError):
+            d = os.path.join(st.root, "recovery", "pending")
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            rt.write_json_atomic(os.path.join(d, "%s-%s-%s.json" % (
+                kind, key, lost.get("control_epoch", lost.get("root_epoch")))),
+                {"kind": kind, "id": key, "lost": lost, "winner": winner, "at": rt.iso(rt.now_ts())})
 
 
 def write_thread_raw(st, t):

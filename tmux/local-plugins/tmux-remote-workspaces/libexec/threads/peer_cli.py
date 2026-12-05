@@ -287,6 +287,12 @@ def cmd_peer_sync(env, args):
             rt.err("%s is not another configured peer" % args[1])
             return rt.EX_FAIL
     results = psy.sync_all(env, only)
+    fn = getattr(sys.modules.get("peer_take"), "recover_lost", None)
+    if callable(fn):  # B23: a claim lost to what was just imported
+        try:
+            fn(env)
+        except Exception as e:  # noqa: BLE001
+            rt.err("recovery: %s" % e)
     worst = 0
     for alias, r in results.items():
         sys.stdout.write(rt.jdump(dict(r, peer=alias)) + "\n")
