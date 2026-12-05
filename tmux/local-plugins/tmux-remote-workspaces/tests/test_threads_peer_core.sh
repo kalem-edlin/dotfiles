@@ -420,7 +420,7 @@ print(m.mirror_store.authorize_locked(st, "root", rec) or "ok")' "$RW_PLUGIN/lib
 }
 eq "pb may write the root it holds" "$(auth_for pb "$Y")" "ok"
 eq "pa may not (the winning root claim names pb)" "$(auth_for pa "$X")" "root_claim_lost"
-eq "...nor write a thread whose claim it lost (T1 went to pb)" "$(auth_for pa "$T1")" "not_owner"
+eq "...nor write a thread whose claim it lost (T1 went to pb; the root gate refuses first)" "$(auth_for pa "$T1")" "root_claim_lost"
 # One host, two threads, one root: the second never holds it.
 Z="$(mkthread pa z1 shared/r)"
 check "a second thread on a root held by another claim has no lock" jqok '.worktree_lock == null' "$(peer_dir pa)/threads/$Z.json"
