@@ -1,6 +1,6 @@
 ---
 name: slack
-description: Read and act on Slack as the user in the UGC CLUB workspace (amplify-ydt4485.slack.com) - read DMs, channels and threads, search messages, download attached files, DM people, post in channels, reply in threads, react, attach files, edit or delete their own messages. Use when the user asks to check, read, find, message, DM, post, reply to, or react to something on Slack.
+description: Read and act on Slack as the user in the UGC CLUB workspace (amplify-ydt4485.slack.com) - read DMs, channels and threads, search messages, download attached files, DM people, post in channels, reply in threads, react, attach files, schedule messages, edit or delete their own messages. Use when the user asks to check, read, find, message, DM, post, reply to, or react to something on Slack.
 ---
 
 Everything here runs as the user, with their name and face. Reading and searching are free: do them whenever they help answer the user. Sending happens only when they ask.
@@ -35,6 +35,8 @@ slack react  <#channel|user> <ts> <emoji>
 slack edit   <permalink> <text|->               # own messages only; replaces the whole text
 slack delete <permalink>
 slack user   [<user>]                           # ID and names; no argument = the user
+slack scheduled [<#channel|user>]               # pending scheduled messages, with ids
+slack unschedule <id>
 ```
 
 - `<user>`: `@handle`, display name, full name, email, or a `U...` ID. In `read`, `#name` is a channel and anything else is the DM with that person. If several people match, it lists them and stops; ask which one.
@@ -42,6 +44,7 @@ slack user   [<user>]                           # ID and names; no argument = th
 - Pass text with `-` and a heredoc for anything multi-line or with quotes.
 - `--file <path>` (repeatable) attaches a file to `dm`, `post`, `reply` or `edit`; the text becomes the message under it. Send docs, logs and long output as a file, not a pasted code block.
 - Every send prints the new message's permalink. Give it to the user. Commands that take a permalink accept any Slack link, including one the user pastes; a link to a reply inside a thread targets that thread.
+- `--at <when>` schedules a `dm`, `post` or `reply` for later instead of sending now: `+30m`, `+2h`, `+1d`, `17:30` (the next one), `2026-12-08 09:00` (local), or an epoch. Slack sends it then. No files. Say the send time in the draft.
 - `--broadcast` also shows a thread reply in the channel. Only when asked. `--dry-run` resolves names and prints what would be sent.
 - Downloaded files can hold secrets. Don't paste their contents anywhere the user didn't ask for.
 

@@ -21,11 +21,15 @@ usage:
   slack edit  <permalink> <text|->              replace the text of your own message
   slack delete <permalink>                       delete your own message
   slack user  [<user>]                          print a user's ID and names (default: you)
+  slack scheduled [<#channel|user>]             list your scheduled messages
+  slack unschedule <id>                         cancel a scheduled message
 
 <user>     @handle, display name, full name, email, or U... ID
 <channel>  #name or C.../G.../D... ID (read: #name is a channel, anything else a DM)
 <text>     Slack mrkdwn; "-" reads it from stdin
 --file P   attach file P (repeatable) to dm, post, reply or edit
+--at WHEN  schedule dm, post or reply instead of sending now (no files):
+           +30m, +2h, +1d, 17:30 (next one), 2026-12-08 09:00 (local), or epoch
 --dry-run  resolve names, print what would be sent, send nothing
 --broadcast  also show the thread reply in the channel
 Sends print the new message's permalink, which reply and react accept.
@@ -43,6 +47,7 @@ fi
 
 dry_run=0
 broadcast=0
+at=""
 count=20
 attach=()
 args=()
@@ -50,6 +55,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) dry_run=1 ;;
     --broadcast) broadcast=1 ;;
+    --at) [ -n "${2:-}" ] || die "--at needs a time"; at=$2; shift ;;
     -n) [[ ${2:-} =~ ^[0-9]+$ ]] || die "-n needs a number"; count=$2; shift ;;
     --file) [ -n "${2:-}" ] && [ -f "$2" ] && [ -r "$2" ] || die "--file needs a readable file"
       attach+=("$2"); shift ;;
@@ -212,10 +218,52 @@ upload() {
   printf '%s' "$list"
 }
 
+# local_epoch "YYYY-MM-DD HH:MM": local time to epoch, BSD or GNU date.
+local_epoch() {
+  date -j -f '%Y-%m-%d %H:%M:%S' "$1:00" +%s 2>/dev/null || date -d "$1" +%s 2>/dev/null ||
+    die "can't read time '$1'"
+}
+
+# when WHEN: prints the epoch for a --at value.
+when() {
+  local w=$1 now e
+  now=$(date +%s)
+  if [[ $w =~ ^[0-9]{10}$ ]]; then e=$w
+  elif [[ $w =~ ^\+([0-9]+)([mhd])$ ]]; then
+    case ${BASH_REMATCH[2]} in m) e=60 ;; h) e=3600 ;; d) e=86400 ;; esac
+    e=$((now + BASH_REMATCH[1] * e))
+  elif [[ $w =~ ^[0-9]{1,2}:[0-9]{2}$ ]]; then
+    e=$(local_epoch "$(date +%Y-%m-%d) $w") || exit 1
+    [ "$e" -gt "$now" ] || e=$((e + 86400))
+  elif [[ $w =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2})[\ T]([0-9]{1,2}:[0-9]{2})$ ]]; then
+    e=$(local_epoch "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}") || exit 1
+  else
+    die "can't read --at '$w' (use +30m, +2h, +1d, 17:30, 2026-12-08 09:00, or epoch)"
+  fi
+  [ "$e" -gt "$now" ] || die "--at '$w' is in the past"
+  [ "$e" -le $((now + 120 * 86400)) ] || die "--at '$w' is more than 120 days out (Slack's limit)"
+  printf '%s' "$e"
+}
+
+# fmt_epoch EPOCH: local "Sat 12-06 17:30".
+fmt_epoch() { date -r "$1" '+%a %m-%d %H:%M' 2>/dev/null || date -d "@$1" '+%a %m-%d %H:%M'; }
+
 # send CHANNEL TEXT [THREAD_TS]: posts (with any --file attached) and prints
-# the permalink.
+# the permalink. With --at it schedules instead and prints the schedule id.
 send() {
   local params=("channel=$1" "text=$2") out ch ts link files fid
+  if [ -n "$post_at" ]; then
+    if [ -n "${3:-}" ]; then params+=("thread_ts=$3"); fi
+    if [ "$broadcast" = 1 ]; then params+=("reply_broadcast=true"); fi
+    params+=("post_at=$post_at")
+    if [ "$dry_run" = 1 ]; then
+      printf 'dry run (%s): chat.scheduleMessage' "$(fmt_epoch "$post_at")"; printf ' %q' "${params[@]}"; echo
+      return
+    fi
+    out=$(api chat.scheduleMessage "${params[@]}") || exit 1
+    echo "scheduled $(jq -r .scheduled_message_id <<<"$out") for $(fmt_epoch "$post_at") in $1"
+    return
+  fi
   if [ ${#attach[@]} -gt 0 ]; then
     if [ "$dry_run" = 1 ]; then
       echo "dry run: upload ${attach[*]}, share in $1${3:+ thread $3} with comment:"; printf '%s\n' "$2"
@@ -254,6 +302,12 @@ send() {
 }
 
 cmd=$1; shift
+post_at=""
+if [ -n "$at" ]; then
+  case "$cmd" in dm|post|reply) ;; *) die "--at works with dm, post and reply" ;; esac
+  [ ${#attach[@]} -eq 0 ] || die "Slack can't schedule a message with files; send the file when the time comes"
+  post_at=$(when "$at") || exit 1
+fi
 [ -n "${SLACK_USER_TOKEN:-}" ] ||
   die "SLACK_USER_TOKEN is not set; add it to $root/.env (setup: $here/SKILL.md)"
 
@@ -310,6 +364,23 @@ case "$cmd" in
     fi
     api chat.update "${params[@]}" >/dev/null
     echo "edited $1"
+    ;;
+  scheduled)
+    [ $# -le 1 ] || { usage >&2; exit 2; }
+    params=()
+    if [ $# -eq 1 ]; then ch=$(conversation "$1") || exit 1; params+=("channel=$ch"); fi
+    out=$(api chat.scheduledMessages.list limit=100 ${params[@]+"${params[@]}"}) || exit 1
+    jq -r '.scheduled_messages | sort_by(.post_at) | .[] | [.id, (.post_at | tostring), .channel_id, ((.text // "") | gsub("\n"; " ") | .[0:120])] | @tsv' <<<"$out" |
+      while IFS=$'\t' read -r id pa ch tx; do printf '%s  %s  %s  %s\n' "$id" "$(fmt_epoch "$pa")" "$ch" "$tx"; done
+    ;;
+  unschedule)
+    [ $# -eq 1 ] || { usage >&2; exit 2; }
+    out=$(api chat.scheduledMessages.list limit=100) || exit 1
+    ch=$(jq -r --arg id "$1" '.scheduled_messages[] | select(.id == $id) | .channel_id' <<<"$out")
+    [ -n "$ch" ] || die "no scheduled message $1 (see: slack scheduled)"
+    if [ "$dry_run" = 1 ]; then echo "dry run: chat.deleteScheduledMessage channel=$ch id=$1"; exit 0; fi
+    api chat.deleteScheduledMessage "channel=$ch" "scheduled_message_id=$1" >/dev/null
+    echo "unscheduled $1"
     ;;
   delete)
     [ $# -eq 1 ] || { usage >&2; exit 2; }
