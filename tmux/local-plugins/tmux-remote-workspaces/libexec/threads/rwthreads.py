@@ -116,7 +116,7 @@ import peer_take  # noqa: E402
 
 class _Self:
     """This module's globals as attributes, for a loader that did not
-    register the module in sys.modules (tests/threads_unit.py)."""
+    register the module in sys.modules."""
 
     def __getattr__(self, name):
         try:
