@@ -16,15 +16,16 @@ see R19); the config itself is a pipe, never a file. `auth=bearer` sends
 `Authorization: Bearer <secret>`; `auth=hmac` sends `t=<unix>,v1=<hex
 HMAC-SHA256 of "<unix>.<body>">` (Stripe-style) in the subscriber-chosen
 `header` (defaults: Authorization, Stripe-Signature). The log
-(<state>/authority/hooks/webhook.log, 0600, rotated at 256 KiB) holds
+(<state>/authority/hooks/webhook.log, or peer/hooks/ in the peer topology, 0600, rotated at 256 KiB) holds
 {at, event_id, subscription_id, http_code | curl_exit | error} and never the
 URL, the secret or the message. No retry: a missed wake is recovered from
 the journal with `rw threads watch`.
 
 Body (Content-Type: application/json):
-  thread_id, status, message (cut to 2000 characters), message_truncated,
+  thread_id, status, message (all assistant text since the last prompt; the tail if cut at 64 Ki characters), message_truncated,
   caller_tag (the thread's), tag (the registration's), subscription_id,
   event_id, sequence, root, host, occurred_at
+  cursor (peer topology only: the opaque cursor of the matched event)
 
 Python 3.9 stdlib only. Exit 0 unless the payload is unreadable.
 """
@@ -40,7 +41,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 
-MESSAGE_CAP = 2000
+MESSAGE_CAP = 64 * 1024
 LOG_CAP = 256 * 1024
 SCHEMES = ("https://", "http://")
 DEFAULT_TIMEOUT = 5.0
@@ -57,11 +58,27 @@ def state_dir():
     )
 
 
-def hook_timeout():
-    """on_status_timeout_seconds from the same config the core reads."""
-    path = os.environ.get("TMUX_REMOTE_WORKSPACES_CONFIG") or os.path.join(
+def config_path():
+    return os.environ.get("TMUX_REMOTE_WORKSPACES_CONFIG") or os.path.join(
         os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "config.json"
     )
+
+
+def store_dir():
+    """`peer` in the peer topology (Env.authority_dir), else `authority`."""
+    try:
+        with open(config_path(), "rb") as f:
+            tm = json.loads(f.read().decode("utf-8", "replace")).get("thread_mirroring")
+        if isinstance(tm, dict) and tm.get("topology") == "peer":
+            return "peer"
+    except (OSError, ValueError, AttributeError):
+        pass
+    return "authority"
+
+
+def hook_timeout():
+    """on_status_timeout_seconds from the same config the core reads."""
+    path = config_path()
     try:
         with open(path, "rb") as f:
             tm = json.loads(f.read().decode("utf-8", "replace")).get("thread_mirroring")
@@ -80,7 +97,7 @@ def now_iso():
 def append_log(entries):
     if not entries:
         return
-    d = os.path.join(state_dir(), "authority", "hooks")
+    d = os.path.join(state_dir(), store_dir(), "hooks")
     try:
         os.makedirs(d, mode=0o700, exist_ok=True)
         path = os.path.join(d, "webhook.log")
@@ -134,9 +151,9 @@ def body_of(ev, sub):
     msg = ev.get("message")
     cut = False
     if isinstance(msg, str) and len(msg) > MESSAGE_CAP:
-        msg, cut = msg[:MESSAGE_CAP], True
+        msg, cut = msg[-MESSAGE_CAP:], True
     tag = sub.get("tag")
-    return {
+    body = {
         "thread_id": ev.get("thread_id"),
         "status": ev.get("status"),
         "message": msg if isinstance(msg, str) else None,
@@ -150,6 +167,9 @@ def body_of(ev, sub):
         "host": ev.get("host"),
         "occurred_at": ev.get("occurred_at"),
     }
+    if isinstance(ev.get("cursor"), str):
+        body["cursor"] = ev["cursor"]  # peer topology (B10): the opaque matched cursor
+    return body
 
 
 def remove_files():
@@ -185,7 +205,7 @@ def main():
 
     log = []
     jobs = []
-    body_dir = os.path.join(state_dir(), "authority", "hooks")
+    body_dir = os.path.join(state_dir(), store_dir(), "hooks")
     if not os.path.isdir(body_dir):
         body_dir = None
     for sub in subs:

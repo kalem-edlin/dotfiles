@@ -132,6 +132,8 @@ def build_list(env, st):
     root_pinned = {t.get("root_id") for t in threads if t.get("pinned") and t.get("root_id")}
     wanted = {t["status_event_sequence"] for t in threads
               if t.get("status") is not None and rt._is_int(t.get("status_event_sequence"))}
+    if env.topology == "peer":
+        wanted = set()  # sequences are per origin there: age from last_activity_at
     commits = _commit_times(st, wanted)
     elig = {}
     rows = []
@@ -165,6 +167,7 @@ def build_list(env, st):
                           "session_id": b.get("session_id")}
                          for b in (t.get("bindings") or []) if isinstance(b, dict)],
             "pane": _pane_of(t),
+            **({"owner_host_id": t.get("owner_host_id")} if env.topology == "peer" else {}),
             "status_only": bool(e.get("status_only")),
             "never_mirror_entry": e.get("never_mirror_entry"),
             "generations": {
@@ -269,7 +272,7 @@ def cmd_list(env, args):
     if p is None:
         return rt.usage_error(LIST_USAGE)
     as_json, host, root, statuses = p
-    if not env.is_authority():
+    if not env.reads_local():
         relay = ["list"]
         if as_json:
             relay.append("--json")
@@ -284,6 +287,8 @@ def cmd_list(env, args):
     with st.lock():
         snap = build_list(env, st)
     snap["threads"] = filter_rows(snap["threads"], host, root, statuses)
+    if env.topology == "peer":
+        rt.peer_sync.decorate_read(env, snap, None)  # B12: served_by, fresh
     if as_json:
         sys.stdout.write(rt.jdump(snap) + "\n")
     else:
